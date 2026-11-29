@@ -6,8 +6,20 @@ All notable changes to nnnyaz are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `<A-p>` properties/chmod overlay with an editable octal mode for the hovered
+  entry or selection, undoable with `u`.
+- `<A-d>` default-app menu built from configured openers. It writes first-match
+  rules into both nnnyaz and Yazi configs inside marker-delimited blocks and
+  updates the XDG default on Linux.
+- `u` undo history for copy, move, rename, trash, symlink/hardlink, and chmod.
+  Partial undos stay on the stack and never overwrite an existing destination.
+
 ### Fixed
 
+- `<A-d>` default-app changes keep utility openers such as `open`, `reveal`, and
+  `set-wallpaper` from the rule they override, so they remain in `O`/`Shift+O`.
 - The open-with menu shows opener descriptions such as `Doom Emacs` instead of
   internal names like `desktop_doom_emacs`.
 - Delete confirmations now accept LF as Enter. Some terminals send LF rather

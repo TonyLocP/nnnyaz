@@ -17,7 +17,9 @@ an `open with` menu. Configuration is declarative TOML, with an optional
 ## Features
 
 - Yazi-style modal navigation and prefix menus, with nnn's startup flags
-- Tabs, marks, nnn bookmarks, trash, bulk rename, and a task manager
+- Tabs, marks, nnn bookmarks, trash, bulk rename, a task manager, and an undo
+  history for reversible file operations
+- Properties/chmod editor and a built-in default-app menu shared with Yazi
 - Preview pane for text, images (Kitty/Sixel), PDFs, fonts, archives, and
   media, with a shared on-disk cache
 - Yazi-compatible `keymap.toml`, `[opener]`/`[open]` rules, sessions, and
@@ -182,6 +184,22 @@ file manager work in both. `NNN_BMS` uses nnn's `key:path;key:path` format:
 ```sh
 export NNN_BMS='d:~/Documents;u:/home/user/Cam Uploads;D:~/Downloads/'
 ```
+
+## File operations, properties, and undo
+
+`u` reverses the most recent completed operation: copy, move, rename, trash,
+symlink/hardlink, or chmod. The task manager appends `u to undo` when a
+reversible operation finishes. Undo lives only in the current session (the
+history holds up to 100 entries), and permanent deletes are not undoable. A
+partial undo stays on the stack; it never overwrites a file that has appeared at
+the old path since the original operation.
+
+`<A-p>` opens the properties overlay. It shows the hovered entry, or the
+selection with an item count, and accepts an octal permissions value (`0755`,
+or `755`) in the status-field editor. The current mode is selected when the
+overlay opens, so typing replaces it. `Enter` applies chmod to every target and
+records the old modes for `u`; `Esc` closes without changes. The field uses the
+same editing keys as prompts, including `Ctrl+Z` to undo an edit.
 
 ## Picker mode
 
@@ -376,6 +394,18 @@ files, `%d`/`%D` to their parent directories, a 1-based suffix picks one target
 `%S` runs once with every target (Yazi's `spread`); otherwise it runs once per
 file. Hovered, yanked, and tab placeholders expand to empty in an opener's
 context, matching Yazi.
+
+`<A-d>` opens a default-app menu for the hovered file. It lists the configured
+openers that match its MIME type (deduplicated by desktop entry or opener name)
+and puts the chosen opener first in both nnnyaz's `config.toml` and the Yazi
+config at `YAZI_CONFIG_HOME`, `XDG_CONFIG_HOME/yazi`, or `~/.config/yazi`. Each
+config keeps its own opener name: a desktop entry is matched across configs even
+when the `[opener]` keys differ, while a purely custom opener is only written to
+a config that defines that name. On Linux, a desktop-entry match is also written
+with `xdg-mime default`, so other applications follow the same choice. Rules
+live in a marker-delimited block, leaving hand-written config outside the
+markers untouched. Utility openers from the replaced rule, such as `open`,
+`reveal`, and `set-wallpaper`, are kept so `O`/`Shift+O` still offers them.
 
 ### `keymap.toml`
 

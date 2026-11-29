@@ -5,7 +5,10 @@ use std::{
     fs,
     io::{self, BufRead, Read, Write},
     ops::Range,
-    os::unix::{ffi::OsStrExt, fs::symlink, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{symlink, MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -41,7 +44,7 @@ use crate::{
         keymap::{Context, KeyChord},
         Config, WhichSortBy, MOUSE_CLICK, MOUSE_DRAG, MOUSE_MOVE, MOUSE_SCROLL, MOUSE_TOUCH,
     },
-    openwith,
+    defaultapp, openwith,
     preview::{
         detect::{self, Kind},
         kitty, yazi, ImageProtocol, Key as PreviewKey, Preview,
@@ -538,6 +541,7 @@ enum Mode {
     Prompt(Prompt),
     Help,
     Info,
+    Properties,
     Spot,
     OpenWith,
     Tasks,
@@ -940,11 +944,59 @@ struct Info {
     lines: Vec<InfoLine>,
 }
 
-/// The modal open-with menu (`O`).
+/// The properties overlay, with an editable octal permissions field.
+struct Properties {
+    paths: Vec<PathBuf>,
+    name: String,
+    path: String,
+    kind: String,
+    size: String,
+    modified: String,
+    owner: String,
+    mode: String,
+    input: Input,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum OpenWithPurpose {
+    Open,
+    SetDefault,
+}
+
+/// The modal open-with menu (`O`, `O` + default-app option).
 struct OpenWith {
     paths: Vec<PathBuf>,
     options: Vec<openwith::Opener>,
     index: usize,
+    purpose: OpenWithPurpose,
+    /// Extra metadata used only when the menu sets a default application.
+    defaults: Vec<defaultapp::Candidate>,
+}
+
+const UNDO_LIMIT: usize = 100;
+
+/// A completed file operation that can be reversed with `u`.
+#[derive(Clone)]
+enum UndoRecord {
+    /// Rename or move: `(new path, old path)` pairs.
+    Move { pairs: Vec<(PathBuf, PathBuf)> },
+    /// Copy or link: remove these newly created paths.
+    Create { paths: Vec<PathBuf> },
+    /// Trash: restore these `.trashinfo` files.
+    Trash { infos: Vec<PathBuf> },
+    /// chmod: restore these permissions.
+    Mode { entries: Vec<(PathBuf, u32)> },
+}
+
+impl UndoRecord {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Move { .. } => "rename/move",
+            Self::Create { .. } => "copy/link",
+            Self::Trash { .. } => "trash",
+            Self::Mode { .. } => "chmod",
+        }
+    }
 }
 
 /// What `open` should do for the current selection or hovered entry.
@@ -1048,6 +1100,9 @@ pub struct App {
     info_cursor: usize,
     info_scroll: usize,
     info_from_tasks: bool,
+    properties: Option<Properties>,
+    /// Reversible file operations, oldest first; `u` pops the last one.
+    undo: Vec<UndoRecord>,
     open_with: Option<OpenWith>,
     tasks: Vec<Task>,
     task_next_id: usize,
@@ -1540,6 +1595,13 @@ fn ratio_percentages((list, preview): (u16, u16)) -> (u16, u16) {
     }
     let first = ((u32::from(list) * 100) / total).clamp(1, 99) as u16;
     (first, 100 - first)
+}
+
+/// Parse the properties editor's octal field, accepting an optional `0o`.
+fn octal_mode(input: &str) -> Option<u32> {
+    let raw = input.trim();
+    let raw = raw.strip_prefix("0o").unwrap_or(raw);
+    u32::from_str_radix(raw, 8).ok().filter(|m| *m <= 0o7777)
 }
 
 fn permissions(mode: u32) -> String {
@@ -2089,6 +2151,7 @@ enum TaskKind {
     Link,
     Hardlink,
     Shell,
+    Undo,
 }
 
 impl TaskKind {
@@ -2103,6 +2166,7 @@ impl TaskKind {
             TaskKind::Link => "symlink",
             TaskKind::Hardlink => "hardlink",
             TaskKind::Shell => "shell",
+            TaskKind::Undo => "undo",
         }
     }
 }
@@ -2138,6 +2202,8 @@ struct TaskProgress {
 struct TaskState {
     status: TaskStatus,
     progress: TaskProgress,
+    /// Set by workers when the operation succeeded far enough to be undone.
+    undo: Option<UndoRecord>,
 }
 
 struct Task {
@@ -2154,6 +2220,7 @@ enum TaskOp {
     Paste {
         pairs: Vec<(PathBuf, PathBuf)>,
         cut: bool,
+        record_undo: bool,
     },
     Delete {
         paths: Vec<PathBuf>,
@@ -2179,6 +2246,9 @@ enum TaskOp {
     Shell {
         command: String,
         cwd: PathBuf,
+    },
+    Undo {
+        record: UndoRecord,
     },
 }
 
@@ -2327,7 +2397,11 @@ fn remove_task(path: &Path, state: &Arc<Mutex<TaskState>>, cancel: &AtomicBool) 
 
 fn run_task(op: TaskOp, state: &Arc<Mutex<TaskState>>, cancel: &Arc<AtomicBool>) {
     let result = match op {
-        TaskOp::Paste { pairs, cut } => run_paste(pairs, cut, state, cancel),
+        TaskOp::Paste {
+            pairs,
+            cut,
+            record_undo,
+        } => run_paste(pairs, cut, record_undo, state, cancel),
         TaskOp::Delete { paths } => run_delete(paths, state, cancel),
         TaskOp::DeleteTrash { paths, infos } => run_delete_trash(paths, infos, state, cancel),
         TaskOp::Trash { paths } => run_trash(paths, state, cancel),
@@ -2336,6 +2410,7 @@ fn run_task(op: TaskOp, state: &Arc<Mutex<TaskState>>, cancel: &Arc<AtomicBool>)
         TaskOp::Link { pairs, relative } => run_link(pairs, relative, state, cancel),
         TaskOp::Hardlink { pairs } => run_hardlink(pairs, state, cancel),
         TaskOp::Shell { command, cwd } => run_shell_task(command, cwd, state, cancel),
+        TaskOp::Undo { record } => run_undo(record, state, cancel),
     };
     if let Some(mut s) = task_lock(state) {
         s.status = if task_cancelled(cancel) {
@@ -2356,6 +2431,7 @@ fn run_task(op: TaskOp, state: &Arc<Mutex<TaskState>>, cancel: &Arc<AtomicBool>)
 fn run_paste(
     pairs: Vec<(PathBuf, PathBuf)>,
     cut: bool,
+    record_undo: bool,
     state: &Arc<Mutex<TaskState>>,
     cancel: &Arc<AtomicBool>,
 ) -> io::Result<()> {
@@ -2365,6 +2441,8 @@ fn run_paste(
         .collect();
     task_set_total(state, counts.iter().sum());
     let mut first_err = None;
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
     for (i, (src, dst)) in pairs.iter().enumerate() {
         if task_cancelled(cancel) {
             return Err(cancelled_error());
@@ -2381,12 +2459,28 @@ fn run_paste(
         } else {
             copy_task(src, dst, state, cancel)
         };
+        if r.is_ok() {
+            if cut {
+                moved.push((dst.clone(), src.clone()));
+            } else {
+                created.push(dst.clone());
+            }
+        }
         if let Err(e) = r {
             if task_cancelled(cancel) {
                 return Err(cancelled_error());
             }
             task_error(state, format!("{}: {e}", src.display()));
             first_err.get_or_insert(e);
+        }
+    }
+    if record_undo {
+        if let Some(mut s) = task_lock(state) {
+            if cut && !moved.is_empty() {
+                s.undo = Some(UndoRecord::Move { pairs: moved });
+            } else if !cut && !created.is_empty() {
+                s.undo = Some(UndoRecord::Create { paths: created });
+            }
         }
     }
     first_err.map_or(Ok(()), Err)
@@ -2462,6 +2556,7 @@ fn run_trash(
         .collect();
     task_set_total(state, counts.iter().sum());
     let mut first_err = None;
+    let mut undone: Vec<PathBuf> = Vec::new();
     for (i, path) in paths.iter().enumerate() {
         if task_cancelled(cancel) {
             return Err(cancelled_error());
@@ -2478,10 +2573,17 @@ fn run_trash(
         let r = match fs::rename(path, &dst) {
             Ok(()) => {
                 task_add(state, counts[i]);
+                undone.push(info.clone());
                 Ok(())
             }
             Err(_) => match copy_task(path, &dst, state, cancel) {
-                Ok(()) => remove_raw(path),
+                Ok(()) => match remove_raw(path) {
+                    Ok(()) => {
+                        undone.push(info.clone());
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
                 Err(e) => {
                     let _ = remove_raw(&dst);
                     Err(e)
@@ -2495,6 +2597,11 @@ fn run_trash(
             }
             task_error(state, format!("{}: {e}", path.display()));
             first_err.get_or_insert(e);
+        }
+    }
+    if !undone.is_empty() {
+        if let Some(mut s) = task_lock(state) {
+            s.undo = Some(UndoRecord::Trash { infos: undone });
         }
     }
     first_err.map_or(Ok(()), Err)
@@ -2576,6 +2683,7 @@ fn run_link(
 ) -> io::Result<()> {
     task_set_total(state, pairs.len());
     let mut first_err = None;
+    let mut created: Vec<PathBuf> = Vec::new();
     for (src, dst) in &pairs {
         if task_cancelled(cancel) {
             return Err(cancelled_error());
@@ -2589,8 +2697,15 @@ fn run_link(
         if let Err(e) = std::os::unix::fs::symlink(&target, dst) {
             task_error(state, format!("{}: {e}", dst.display()));
             first_err.get_or_insert(e);
+        } else {
+            created.push(dst.clone());
         }
         task_add(state, 1);
+    }
+    if !created.is_empty() {
+        if let Some(mut s) = task_lock(state) {
+            s.undo = Some(UndoRecord::Create { paths: created });
+        }
     }
     first_err.map_or(Ok(()), Err)
 }
@@ -2602,6 +2717,7 @@ fn run_hardlink(
 ) -> io::Result<()> {
     task_set_total(state, pairs.len());
     let mut first_err = None;
+    let mut created: Vec<PathBuf> = Vec::new();
     for (src, dst) in &pairs {
         if task_cancelled(cancel) {
             return Err(cancelled_error());
@@ -2610,8 +2726,141 @@ fn run_hardlink(
         if let Err(e) = fs::hard_link(src, dst) {
             task_error(state, format!("{}: {e}", dst.display()));
             first_err.get_or_insert(e);
+        } else {
+            created.push(dst.clone());
         }
         task_add(state, 1);
+    }
+    if !created.is_empty() {
+        if let Some(mut s) = task_lock(state) {
+            s.undo = Some(UndoRecord::Create { paths: created });
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+fn undo_step(
+    state: &Arc<Mutex<TaskState>>,
+    path: &Path,
+    result: io::Result<()>,
+    first_err: &mut Option<io::Error>,
+) {
+    task_current(state, path);
+    if let Err(e) = result {
+        if e.kind() != io::ErrorKind::NotFound {
+            task_error(state, format!("{}: {e}", path.display()));
+            first_err.get_or_insert(e);
+        }
+    }
+    task_add(state, 1);
+}
+
+/// Apply an undo record in the background. Missing targets are treated as
+/// already undone; anything that cannot be safely reversed stays on the stack.
+/// In particular, a move is never undone over an existing file.
+fn run_undo(
+    record: UndoRecord,
+    state: &Arc<Mutex<TaskState>>,
+    cancel: &Arc<AtomicBool>,
+) -> io::Result<()> {
+    let total = match &record {
+        UndoRecord::Move { pairs } => pairs.len(),
+        UndoRecord::Create { paths } => paths.len(),
+        UndoRecord::Trash { infos } => infos.len(),
+        UndoRecord::Mode { entries } => entries.len(),
+    };
+    task_set_total(state, total);
+    let mut first_err = None;
+
+    let remaining = match record {
+        UndoRecord::Move { pairs } => {
+            let mut pending = Vec::new();
+            for (new, old) in pairs {
+                if task_cancelled(cancel) {
+                    pending.push((new, old));
+                    break;
+                }
+                if fs::symlink_metadata(&new).is_err() {
+                    undo_step(state, &new, Ok(()), &mut first_err);
+                    continue;
+                }
+                if fs::symlink_metadata(&old).is_ok() {
+                    let err = io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("destination exists: {}", old.display()),
+                    );
+                    undo_step(state, &new, Err(err), &mut first_err);
+                    pending.push((new, old));
+                    continue;
+                }
+                let r = fs::rename(&new, &old);
+                if r.is_err() {
+                    pending.push((new.clone(), old));
+                }
+                undo_step(state, &new, r, &mut first_err);
+            }
+            (!pending.is_empty()).then_some(UndoRecord::Move { pairs: pending })
+        }
+        UndoRecord::Create { paths } => {
+            let mut pending = Vec::new();
+            for path in paths {
+                if task_cancelled(cancel) {
+                    pending.push(path);
+                    break;
+                }
+                if fs::symlink_metadata(&path).is_err() {
+                    undo_step(state, &path, Ok(()), &mut first_err);
+                    continue;
+                }
+                let r = remove_raw(&path);
+                if r.is_err() {
+                    pending.push(path.clone());
+                }
+                undo_step(state, &path, r, &mut first_err);
+            }
+            (!pending.is_empty()).then_some(UndoRecord::Create { paths: pending })
+        }
+        UndoRecord::Trash { infos } => {
+            let mut pending = Vec::new();
+            for info in infos {
+                if task_cancelled(cancel) {
+                    pending.push(info);
+                    break;
+                }
+                if fs::symlink_metadata(&info).is_err() {
+                    undo_step(state, &info, Ok(()), &mut first_err);
+                    continue;
+                }
+                let r = restore_trash(&info).map(|_| ());
+                if r.is_err() {
+                    pending.push(info.clone());
+                }
+                undo_step(state, &info, r, &mut first_err);
+            }
+            (!pending.is_empty()).then_some(UndoRecord::Trash { infos: pending })
+        }
+        UndoRecord::Mode { entries } => {
+            let mut pending = Vec::new();
+            for (path, mode) in entries {
+                if task_cancelled(cancel) {
+                    pending.push((path, mode));
+                    break;
+                }
+                if fs::symlink_metadata(&path).is_err() {
+                    undo_step(state, &path, Ok(()), &mut first_err);
+                    continue;
+                }
+                let r = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+                if r.is_err() {
+                    pending.push((path.clone(), mode));
+                }
+                undo_step(state, &path, r, &mut first_err);
+            }
+            (!pending.is_empty()).then_some(UndoRecord::Mode { entries: pending })
+        }
+    };
+    if let Some(mut s) = task_lock(state) {
+        s.undo = remaining;
     }
     first_err.map_or(Ok(()), Err)
 }
@@ -3209,6 +3458,9 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("m …", "linemode; m x sets mark"),
     ("_ / Alt+-", "symlink relative / absolute"),
     ("Ctrl+-", "hardlink"),
+    ("u", "undo last operation"),
+    ("Alt+p", "properties / chmod permissions"),
+    ("Alt+d", "set default app"),
     ("", "View"),
     ("J / K", "seek preview"),
     ("+ / - / 0", "zoom in / out / fit"),
@@ -3472,6 +3724,8 @@ impl App {
             info_cursor: 0,
             info_scroll: 0,
             info_from_tasks: false,
+            properties: None,
+            undo: Vec::new(),
             open_with: None,
             tasks: Vec::new(),
             task_next_id: 1,
@@ -4775,6 +5029,12 @@ impl App {
         match apply_bulk_rename(&plan) {
             Ok(()) => {
                 let n = plan.len();
+                self.push_undo(UndoRecord::Move {
+                    pairs: plan
+                        .iter()
+                        .map(|(src, dst)| (dst.clone(), src.clone()))
+                        .collect(),
+                });
                 self.focus = plan[0]
                     .1
                     .file_name()
@@ -4819,6 +5079,9 @@ impl App {
         }
         match fs::rename(&entry.path, &dest) {
             Ok(()) => {
+                self.push_undo(UndoRecord::Move {
+                    pairs: vec![(dest.clone(), entry.path.clone())],
+                });
                 self.focus = Some(name.to_string());
                 self.reload();
                 self.status = format!("renamed to {name}");
@@ -4960,6 +5223,47 @@ impl App {
             paths,
             options,
             index: 0,
+            purpose: OpenWithPurpose::Open,
+            defaults: Vec::new(),
+        });
+        self.mode = Mode::OpenWith;
+    }
+
+    /// `<A-d>`: reuse the current file's configured openers as default-app
+    /// candidates. The menu writes first-match rules into both configs and asks
+    /// XDG to use the matching desktop entry system-wide.
+    fn start_set_default_app(&mut self) {
+        let Some(path) = self
+            .current()
+            .map(|e| e.path.clone())
+            .or_else(|| self.targets().into_iter().next())
+        else {
+            return;
+        };
+        let Some(mime) = openwith::file_mime(&path) else {
+            self.status = "set default app: unknown mimetype".into();
+            return;
+        };
+        let defaults = defaultapp::candidates(&path, self.config.open.as_ref());
+        if defaults.is_empty() {
+            self.status = format!("no configurable openers for {mime}");
+            return;
+        }
+        let options = defaults
+            .iter()
+            .map(|c| openwith::Opener {
+                name: c.name.clone(),
+                desc: Some(c.desc.clone()),
+                command: format!("nnnyaz:set-default:{}", c.name),
+                block: false,
+            })
+            .collect();
+        self.open_with = Some(OpenWith {
+            paths: vec![path],
+            options,
+            index: 0,
+            purpose: OpenWithPurpose::SetDefault,
+            defaults,
         });
         self.mode = Mode::OpenWith;
     }
@@ -5018,6 +5322,22 @@ impl App {
             return;
         };
         self.mode = Mode::Normal;
+        if state.purpose == OpenWithPurpose::SetDefault {
+            let Some(candidate) = state.defaults.get(index).cloned() else {
+                return;
+            };
+            let Some(path) = state.paths.first() else {
+                return;
+            };
+            let Some(mime) = openwith::file_mime(path) else {
+                return;
+            };
+            self.status = match defaultapp::apply(&mime, &candidate, &mut self.config.open) {
+                Ok(message) => message,
+                Err(e) => e,
+            };
+            return;
+        }
         if op.command.starts_with("nnnyaz:trash-restore") {
             self.restore_selected();
             return;
@@ -5384,7 +5704,11 @@ impl App {
         self.spawn_task(
             TaskKind::Copy,
             format!("Paste {n} item(s) from clipboard"),
-            TaskOp::Paste { pairs, cut: false },
+            TaskOp::Paste {
+                pairs,
+                cut: false,
+                record_undo: true,
+            },
         );
         self.status = format!("pasting {n} file(s) from clipboard…");
     }
@@ -5478,7 +5802,19 @@ impl App {
                 }
             }
             Prompt::Rename => match self.current() {
-                Some(e) => fs::rename(&e.path, self.cwd.join(&name)),
+                Some(e) => {
+                    let src = e.path.clone();
+                    let dst = self.cwd.join(&name);
+                    match fs::rename(&src, &dst) {
+                        Ok(()) => {
+                            self.push_undo(UndoRecord::Move {
+                                pairs: vec![(dst, src)],
+                            });
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
                 None => return,
             },
             Prompt::Delete
@@ -5642,7 +5978,11 @@ impl App {
         self.spawn_task(
             if cut { TaskKind::Move } else { TaskKind::Copy },
             format!("{} {n} item(s)", if cut { "Move" } else { "Copy" }),
-            TaskOp::Paste { pairs, cut },
+            TaskOp::Paste {
+                pairs,
+                cut,
+                record_undo: true,
+            },
         );
         if cut {
             self.yank = None;
@@ -5697,10 +6037,30 @@ impl App {
         self.status = format!("hardlinking {n} item(s)…");
     }
 
+    fn push_undo(&mut self, record: UndoRecord) {
+        self.undo.push(record);
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.drain(0..self.undo.len() - UNDO_LIMIT);
+        }
+    }
+
+    /// `u`: reverse the most recent completed operation. A partial undo puts
+    /// the unfinished part back on the stack when its task finishes.
+    fn undo_last(&mut self) {
+        let Some(record) = self.undo.pop() else {
+            self.status = "nothing to undo".into();
+            return;
+        };
+        let title = format!("Undo {}", record.label());
+        self.spawn_task(TaskKind::Undo, title, TaskOp::Undo { record });
+        self.status = "undoing…".into();
+    }
+
     fn spawn_task(&mut self, kind: TaskKind, title: String, op: TaskOp) {
         let state = Arc::new(Mutex::new(TaskState {
             status: TaskStatus::Running,
             progress: TaskProgress::default(),
+            undo: None,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
@@ -5722,9 +6082,11 @@ impl App {
     fn poll_tasks(&mut self) -> bool {
         let mut changed = false;
         let mut finished = None;
+        let mut undo_count = 0;
+        let mut records = Vec::new();
         for task in &mut self.tasks {
-            let status = match task.state.lock() {
-                Ok(s) => s.status,
+            let (status, undo) = match task.state.lock() {
+                Ok(s) => (s.status, s.undo.clone()),
                 Err(_) => continue,
             };
             if status == TaskStatus::Running {
@@ -5732,14 +6094,25 @@ impl App {
             } else if task.finished.is_none() {
                 task.finished = Some(Instant::now());
                 changed = true;
+                if let Some(record) = undo {
+                    records.push(record);
+                    undo_count += 1;
+                }
                 finished = Some((task.title.clone(), status));
             }
+        }
+        for record in records {
+            self.push_undo(record);
         }
         if finished.is_some() {
             self.reload();
         }
         if let Some((title, status)) = finished {
-            self.status = format!("{title}: {}", status.label());
+            self.status = if undo_count > 0 {
+                format!("{title}: {} · u to undo", status.label())
+            } else {
+                format!("{title}: {}", status.label())
+            };
         }
         if !self.tasks_running() {
             self.quit_warned = false;
@@ -6137,6 +6510,189 @@ impl App {
         self.shell_block = block;
         self.shell_history_pos = None;
         self.mode = Mode::Prompt(Prompt::Shell);
+    }
+
+    /// `<A-p>`: show the hovered/selection's metadata with an editable octal
+    /// permissions field. Enter applies chmod to every target.
+    fn start_properties(&mut self) {
+        let paths = self.targets();
+        let Some(first) = paths.first().cloned() else {
+            return;
+        };
+        let meta = fs::metadata(&first)
+            .or_else(|_| fs::symlink_metadata(&first))
+            .ok();
+        let lmeta = fs::symlink_metadata(&first).ok();
+        let is_link = lmeta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+        let kind = if is_link {
+            "symlink"
+        } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
+            "directory"
+        } else {
+            match detect::detect(&first) {
+                Kind::Text => "text",
+                Kind::Json => "json",
+                Kind::Image => "image",
+                Kind::Video => "video",
+                Kind::Pdf => "pdf",
+                Kind::Font => "font",
+                Kind::Archive => "archive",
+                Kind::Binary => "binary",
+            }
+        };
+        let mode = meta
+            .as_ref()
+            .map(|m| format!("{:04o}", m.mode() & 0o7777))
+            .unwrap_or_else(|| "----".into());
+        let owner = match meta.as_ref() {
+            Some(m) => {
+                let user = id_name("/etc/passwd", m.uid()).unwrap_or_else(|| m.uid().to_string());
+                let group = id_name("/etc/group", m.gid()).unwrap_or_else(|| m.gid().to_string());
+                format!("{user}:{group}")
+            }
+            None => "-".into(),
+        };
+        let name = if paths.len() == 1 {
+            first
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("?")
+                .to_string()
+        } else {
+            format!("{} selected items", paths.len())
+        };
+        let mut input = Input::new(mode.clone());
+        input.select_all();
+        self.properties = Some(Properties {
+            paths,
+            name,
+            path: first.display().to_string(),
+            kind: kind.to_string(),
+            size: meta
+                .as_ref()
+                .map(|m| human(m.len()))
+                .unwrap_or_else(|| "-".into()),
+            modified: format_time(meta.as_ref().and_then(|m| m.modified().ok())),
+            owner,
+            mode,
+            input,
+        });
+        self.mode = Mode::Properties;
+    }
+
+    fn handle_properties_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if !ctrl && matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+            self.properties = None;
+            self.mode = Mode::Normal;
+            return;
+        }
+        match key.code {
+            KeyCode::Enter if !ctrl => self.apply_properties(),
+            KeyCode::Backspace => {
+                if let Some(p) = &mut self.properties {
+                    p.input.backspace();
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(p) = &mut self.properties {
+                    p.input.delete();
+                }
+            }
+            KeyCode::Left if shift => {
+                if let Some(p) = &mut self.properties {
+                    p.input.select_left();
+                }
+            }
+            KeyCode::Right if shift => {
+                if let Some(p) = &mut self.properties {
+                    p.input.select_right();
+                }
+            }
+            KeyCode::Home if shift => {
+                if let Some(p) = &mut self.properties {
+                    p.input.select_home();
+                }
+            }
+            KeyCode::End if shift => {
+                if let Some(p) = &mut self.properties {
+                    p.input.select_end();
+                }
+            }
+            KeyCode::Left => {
+                if let Some(p) = &mut self.properties {
+                    p.input.move_left();
+                }
+            }
+            KeyCode::Right => {
+                if let Some(p) = &mut self.properties {
+                    p.input.move_right();
+                }
+            }
+            KeyCode::Home => {
+                if let Some(p) = &mut self.properties {
+                    p.input.move_home();
+                }
+            }
+            KeyCode::End => {
+                if let Some(p) = &mut self.properties {
+                    p.input.move_end();
+                }
+            }
+            KeyCode::Char(c) if ctrl => {
+                if let Some(p) = &mut self.properties {
+                    apply_ctrl_edit(&mut p.input, c, shift);
+                }
+            }
+            KeyCode::Char(c) if !ctrl && ('0'..='7').contains(&c) => {
+                if let Some(p) = &mut self.properties {
+                    p.input.insert(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Validate the octal field, chmod every target, and record the old modes
+    /// so `u` can restore them.
+    fn apply_properties(&mut self) {
+        let Some(state) = self.properties.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        self.mode = Mode::Normal;
+        let Some(mode) = octal_mode(state.input.as_str()) else {
+            self.status = "chmod: enter an octal mode from 0000 to 7777".into();
+            return;
+        };
+        let mut entries = Vec::new();
+        let mut errors = Vec::new();
+        for path in &state.paths {
+            match fs::metadata(path) {
+                Ok(meta) => {
+                    let old = meta.mode() & 0o7777;
+                    if old == mode {
+                        continue;
+                    }
+                    match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+                        Ok(()) => entries.push((path.clone(), old)),
+                        Err(e) => errors.push(format!("{}: {e}", path.display())),
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            }
+        }
+        if !entries.is_empty() {
+            self.push_undo(UndoRecord::Mode { entries });
+            self.status = format!("chmod {:04o} on {} item(s)", mode, state.paths.len());
+        } else if errors.is_empty() {
+            self.status = "permissions unchanged".into();
+        }
+        if !errors.is_empty() {
+            self.status = format!("chmod: {}", errors.join("; "));
+        }
+        self.reload();
     }
 
     /// Recall a command with Up/Down in the shell prompt, following nnn's
@@ -6778,6 +7334,10 @@ impl App {
                 self.handle_open_with_key(key, term);
                 return Ok(false);
             }
+            Mode::Properties => {
+                self.handle_properties_key(key);
+                return Ok(false);
+            }
             Mode::Info | Mode::Spot | Mode::Tasks | Mode::Normal => {}
         }
 
@@ -6786,6 +7346,10 @@ impl App {
         if ctrl_c {
             match self.mode {
                 Mode::Info => self.close_info(),
+                Mode::Properties => {
+                    self.properties = None;
+                    self.mode = Mode::Normal;
+                }
                 Mode::Spot => self.mode = Mode::Normal,
                 Mode::Tasks => self.mode = Mode::Normal,
                 Mode::Normal => {
@@ -6816,6 +7380,7 @@ impl App {
             Mode::Normal => Context::Mgr,
             Mode::Tasks => Context::Tasks,
             Mode::Info | Mode::Spot => Context::Info,
+            Mode::Properties => Context::Mgr,
             _ => return Ok(false),
         };
         if let Some(quit) = self.handle_mapped_key(ctx, key, term)? {
@@ -6919,6 +7484,10 @@ impl App {
             Action::Close => match self.mode {
                 Mode::Tasks => self.mode = Mode::Normal,
                 Mode::Info => self.close_info(),
+                Mode::Properties => {
+                    self.properties = None;
+                    self.mode = Mode::Normal;
+                }
                 Mode::Spot => self.mode = Mode::Normal,
                 _ => {}
             },
@@ -6971,6 +7540,9 @@ impl App {
             Action::Open => self.open(term),
             Action::Enter => self.enter(term),
             Action::OpenWith => self.start_open_with(),
+            Action::Properties => self.start_properties(),
+            Action::SetDefaultApp => self.start_set_default_app(),
+            Action::Undo => self.undo_last(),
             Action::History(n) => {
                 if n < 0 {
                     self.history_back();
@@ -7505,7 +8077,18 @@ impl App {
             }
             Mode::Spot => "spot — j/k scroll · h/l swipe · c c copy path · Esc close".into(),
             Mode::Tasks => "tasks — j/k move · Enter inspect · x cancel · Esc/w close".into(),
-            Mode::OpenWith => "open with — j/k move · Enter open · Esc cancel".into(),
+            Mode::OpenWith => {
+                if self
+                    .open_with
+                    .as_ref()
+                    .is_some_and(|s| s.purpose == OpenWithPurpose::SetDefault)
+                {
+                    "set default app — j/k move · Enter apply · Esc cancel".into()
+                } else {
+                    "open with — j/k move · Enter open · Esc cancel".into()
+                }
+            }
+            Mode::Properties => "properties — octal mode · Enter apply · Esc close".into(),
             Mode::Prompt(Prompt::Delete) => {
                 let n = self.targets().len();
                 match self.pending_delete {
@@ -7658,6 +8241,18 @@ impl App {
             }
             Mode::Prompt(p) => self.draw_prompt_status(f, rows[1], p),
             Mode::Help if self.help_search => self.draw_help_search_status(f, rows[1]),
+            Mode::Properties => {
+                let prefix = "chmod (octal): ".to_string();
+                let hint = (Span::raw("Enter apply · Esc close").width() + 16
+                    <= rows[1].width as usize)
+                    .then_some("Enter apply · Esc close");
+                let input = self
+                    .properties
+                    .as_ref()
+                    .map(|p| &p.input)
+                    .unwrap_or(&self.input);
+                self.draw_input_status(f, rows[1], &prefix, hint, input);
+            }
             _ => f.render_widget(Paragraph::new(text).style(status_style), rows[1]),
         }
         self.draw_completions(f);
@@ -7667,6 +8262,9 @@ impl App {
         }
         if matches!(self.mode, Mode::Info) {
             self.draw_info(f);
+        }
+        if matches!(self.mode, Mode::Properties) {
+            self.draw_properties(f);
         }
         if matches!(self.mode, Mode::OpenWith) {
             self.draw_open_with(f);
@@ -7688,6 +8286,7 @@ impl App {
         let ctx = match self.mode {
             Mode::Tasks => Context::Tasks,
             Mode::Info | Mode::Spot => Context::Info,
+            Mode::Properties => Context::Mgr,
             Mode::Help => Context::Help,
             _ => Context::Mgr,
         };
@@ -7794,6 +8393,58 @@ impl App {
                 Block::bordered()
                     .border_style(self.config.theme.border)
                     .title(title),
+            ),
+            rect,
+        );
+    }
+
+    fn draw_properties(&self, f: &mut Frame) {
+        let Some(p) = &self.properties else {
+            return;
+        };
+        let area = f.area();
+        if area.width < 30 || area.height < 6 {
+            return;
+        }
+        let width = 72.min(area.width.saturating_sub(4));
+        let avail = width.saturating_sub(20) as usize;
+        let rows: Vec<(&str, &str)> = vec![
+            ("Name", &p.name),
+            ("Path", &p.path),
+            ("Type", &p.kind),
+            ("Size", &p.size),
+            ("Modified", &p.modified),
+            ("Owner", &p.owner),
+            ("Mode", &p.mode),
+        ];
+        let mut lines: Vec<Line<'static>> = rows
+            .into_iter()
+            .map(|(label, value)| {
+                Line::from(vec![
+                    Span::styled(format!("  {label:<10}"), self.config.theme.info_label),
+                    Span::raw(truncate_chars(value, avail)),
+                ])
+            })
+            .collect();
+        if p.paths.len() > 1 {
+            lines.push(Line::from(Span::styled(
+                format!("  chmod applies to {} items", p.paths.len()),
+                self.config.theme.dim,
+            )));
+        }
+        let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+        let rect = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        f.render_widget(Clear, rect);
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::bordered()
+                    .border_style(self.config.theme.border)
+                    .title(" properties "),
             ),
             rect,
         );
@@ -8078,9 +8729,14 @@ impl App {
                 Line::from(Span::styled(truncate_chars(&text, inner), style))
             })
             .collect();
+        let title = if state.purpose == OpenWithPurpose::SetDefault {
+            " set default app "
+        } else {
+            " open with "
+        };
         f.render_widget(Clear, rect);
         f.render_widget(
-            Paragraph::new(lines).block(Block::bordered().title(" open with ")),
+            Paragraph::new(lines).block(Block::bordered().title(title)),
             rect,
         );
     }
@@ -9268,6 +9924,7 @@ mod tests {
         let state = Arc::new(Mutex::new(TaskState {
             status: TaskStatus::Running,
             progress: TaskProgress::default(),
+            undo: None,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let result = run_shell_task(
@@ -9282,6 +9939,140 @@ mod tests {
         assert!(state.progress.output.iter().any(|line| line == "oops"));
         assert_eq!(state.progress.done, 1);
         drop(state);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn octal_mode_accepts_permissions_field_values() {
+        assert_eq!(octal_mode("0755"), Some(0o755));
+        assert_eq!(octal_mode(" 640 "), Some(0o640));
+        assert_eq!(octal_mode("0o7777"), Some(0o7777));
+        assert_eq!(octal_mode(""), None);
+        assert_eq!(octal_mode("0888"), None);
+        assert_eq!(octal_mode("10000"), None);
+    }
+
+    #[test]
+    fn undo_move_keeps_a_partial_record_when_destination_exists() {
+        let dir = tmp_dir("undo-move");
+        let old = dir.join("old.txt");
+        let new = dir.join("new.txt");
+        fs::write(&old, b"moved").unwrap();
+        fs::rename(&old, &new).unwrap();
+        fs::write(&old, b"created since the move").unwrap();
+
+        let state = Arc::new(Mutex::new(TaskState {
+            status: TaskStatus::Running,
+            progress: TaskProgress::default(),
+            undo: None,
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_task(
+            TaskOp::Undo {
+                record: UndoRecord::Move {
+                    pairs: vec![(new.clone(), old.clone())],
+                },
+            },
+            &state,
+            &cancel,
+        );
+
+        assert_eq!(fs::read_to_string(&old).unwrap(), "created since the move");
+        assert!(new.is_file());
+        assert!(matches!(
+            state.lock().unwrap().undo,
+            Some(UndoRecord::Move { .. })
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn copy_records_undo_and_undo_removes_the_copy() {
+        let dir = tmp_dir("undo-copy");
+        let src = dir.join("source.txt");
+        let dst = dir.join("copy.txt");
+        fs::write(&src, b"data").unwrap();
+        let state = Arc::new(Mutex::new(TaskState {
+            status: TaskStatus::Running,
+            progress: TaskProgress::default(),
+            undo: None,
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_task(
+            TaskOp::Paste {
+                pairs: vec![(src.clone(), dst.clone())],
+                cut: false,
+                record_undo: true,
+            },
+            &state,
+            &cancel,
+        );
+        assert!(dst.is_file());
+        let record = state.lock().unwrap().undo.clone().unwrap();
+
+        let undo_state = Arc::new(Mutex::new(TaskState {
+            status: TaskStatus::Running,
+            progress: TaskProgress::default(),
+            undo: None,
+        }));
+        run_task(TaskOp::Undo { record }, &undo_state, &cancel);
+        assert!(!dst.exists());
+        assert!(src.is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn links_record_undo_and_undo_removes_only_the_link() {
+        let dir = tmp_dir("undo-links");
+        let src = dir.join("source.txt");
+        let link = dir.join("link.txt");
+        let hard = dir.join("hard.txt");
+        fs::write(&src, b"data").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let link_state = Arc::new(Mutex::new(TaskState {
+            status: TaskStatus::Running,
+            progress: TaskProgress::default(),
+            undo: None,
+        }));
+        run_task(
+            TaskOp::Link {
+                pairs: vec![(src.clone(), link.clone())],
+                relative: false,
+            },
+            &link_state,
+            &cancel,
+        );
+        let record = link_state.lock().unwrap().undo.clone().unwrap();
+        let undo_state = Arc::new(Mutex::new(TaskState {
+            status: TaskStatus::Running,
+            progress: TaskProgress::default(),
+            undo: None,
+        }));
+        run_task(TaskOp::Undo { record }, &undo_state, &cancel);
+        assert!(fs::symlink_metadata(&link).is_err());
+
+        let hard_state = Arc::new(Mutex::new(TaskState {
+            status: TaskStatus::Running,
+            progress: TaskProgress::default(),
+            undo: None,
+        }));
+        run_task(
+            TaskOp::Hardlink {
+                pairs: vec![(src.clone(), hard.clone())],
+            },
+            &hard_state,
+            &cancel,
+        );
+        let record = hard_state.lock().unwrap().undo.clone().unwrap();
+        let undo_state = Arc::new(Mutex::new(TaskState {
+            status: TaskStatus::Running,
+            progress: TaskProgress::default(),
+            undo: None,
+        }));
+        run_task(TaskOp::Undo { record }, &undo_state, &cancel);
+        assert!(!hard.exists());
+        assert_eq!(fs::read_to_string(&src).unwrap(), "data");
         fs::remove_dir_all(dir).unwrap();
     }
 

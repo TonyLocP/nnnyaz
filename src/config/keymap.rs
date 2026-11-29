@@ -707,6 +707,9 @@ impl Default for Keymap {
             ("r", "rename", None),
             ("a", "create", None),
             ("A", "bulk_create", None),
+            ("<A-p>", "properties", Some("properties / chmod")),
+            ("<A-d>", "set_default_app", Some("set default app")),
+            ("u", "undo", Some("undo last operation")),
             ("f", "filter", None),
             ("/", "find", None),
             ("?", "find backward", None),
@@ -975,6 +978,21 @@ mod tests {
             .walk(&parse_seq("m").unwrap())
             .unwrap()
             .has_children());
+    }
+
+    #[test]
+    fn default_keymap_has_properties_default_app_and_undo() {
+        let km = Keymap::default();
+        let action = |seq: &str| {
+            km.mgr
+                .walk(&parse_seq(seq).unwrap())
+                .unwrap()
+                .action()
+                .cloned()
+        };
+        assert_eq!(action("<A-p>"), Some(Action::Properties));
+        assert_eq!(action("<A-d>"), Some(Action::SetDefaultApp));
+        assert_eq!(action("u"), Some(Action::Undo));
     }
 
     #[test]

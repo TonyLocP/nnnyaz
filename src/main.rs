@@ -8,6 +8,7 @@ use std::{
 mod action;
 mod app;
 mod config;
+mod defaultapp;
 mod openwith;
 mod preview;
 mod translit;

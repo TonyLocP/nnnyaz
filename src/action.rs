@@ -67,6 +67,9 @@ pub enum Action {
     Rename,
     Create,
     BulkCreate,
+    Properties,
+    SetDefaultApp,
+    Undo,
     Filter,
     Find(bool),
     FindNext(bool),
@@ -238,6 +241,9 @@ impl Action {
             Action::Rename => "rename",
             Action::Create => "create",
             Action::BulkCreate => "bulk_create",
+            Action::Properties => "properties",
+            Action::SetDefaultApp => "set_default_app",
+            Action::Undo => "undo",
             Action::Filter => "filter",
             Action::Find(_) => "find",
             Action::FindNext(_) => "find_next",
@@ -412,6 +418,9 @@ impl Action {
             "rename" => Action::Rename,
             "create" => Action::Create,
             "bulk_create" => Action::BulkCreate,
+            "properties" | "props" | "chmod" => Action::Properties,
+            "set_default_app" | "set-default-app" => Action::SetDefaultApp,
+            "undo" => Action::Undo,
             "filter" => Action::Filter,
             "find" => Action::Find(!previous),
             "find_next" | "find_arrow" => Action::FindNext(!previous),
@@ -571,6 +580,11 @@ mod tests {
         assert_eq!(parse("yank --cut").unwrap(), Action::Cut);
         assert_eq!(parse("remove").unwrap(), Action::Trash);
         assert_eq!(parse("remove --permanently").unwrap(), Action::Delete);
+        assert_eq!(parse("properties").unwrap(), Action::Properties);
+        assert_eq!(parse("chmod").unwrap(), Action::Properties);
+        assert_eq!(parse("set_default_app").unwrap(), Action::SetDefaultApp);
+        assert_eq!(parse("set-default-app").unwrap(), Action::SetDefaultApp);
+        assert_eq!(parse("undo").unwrap(), Action::Undo);
         assert_eq!(parse("plugin fd").unwrap(), Action::Search(SearchKind::Fd));
         assert_eq!(parse("plugin rg").unwrap(), Action::Search(SearchKind::Rg));
         assert_eq!(parse("plugin fzf").unwrap(), Action::Fzf);

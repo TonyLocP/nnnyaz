@@ -26,6 +26,9 @@ are candidates, roughly in priority order.
       and provides cd-on-quit plus the `f` alias (`y` remains yazi).
 - [x] **Delete confirmation Enter fix** — LF/Ctrl+J is accepted as Enter, with
       a pty regression check in `scripts/pty-smoke.py`.
+- [x] **Dolphin-like file tools** — `<A-p>` properties/chmod, `<A-d>` built-in
+      default-app menu shared with Yazi, and `u` undo history for reversible
+      operations. Undo is conflict-safe and session-scoped.
 - [x] **CI and releases** — GitHub Actions runs formatting, clippy, tests, and
       a release build on Linux and macOS. Tagged releases publish archives for
       Linux (x86_64/aarch64) and macOS (Intel/Apple Silicon) with SHA-256
