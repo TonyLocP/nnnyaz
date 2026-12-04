@@ -211,6 +211,16 @@ impl Input {
         (anchor != self.cursor).then(|| anchor.min(self.cursor)..anchor.max(self.cursor))
     }
 
+    /// Text to copy from a prompt: the selection when present, else the whole
+    /// buffer. Rename starts with the stem selected, so `Ctrl+y` there copies
+    /// the name without its extension until the selection is cleared.
+    fn copy_text(&self) -> &str {
+        match self.selection() {
+            Some(range) => &self.text[range],
+            None => &self.text,
+        }
+    }
+
     /// Replace the selection, if any, with `with`.
     fn replace_selection(&mut self, with: &str) {
         if let Some(range) = self.selection() {
@@ -386,16 +396,170 @@ impl Input {
             self.replace_selection("");
             return;
         }
-        let start = self.text[..self.cursor]
-            .char_indices()
-            .rev()
-            .skip_while(|(_, c)| c.is_whitespace())
-            .find(|(_, c)| c.is_whitespace())
-            .map_or(0, |(i, c)| i + c.len_utf8());
+        let start = self.prev_word_start_from(self.cursor);
         if start < self.cursor {
             self.save();
             self.text.drain(start..self.cursor);
             self.cursor = start;
+        }
+    }
+
+    /// Byte offset just after the character at `at`, for Vim's `a`/`x`/`e`.
+    fn boundary_after(&self, at: usize) -> usize {
+        self.text[at..]
+            .char_indices()
+            .nth(1)
+            .map_or(self.text.len(), |(i, _)| at + i)
+    }
+
+    fn char_at(&self, at: usize) -> Option<char> {
+        self.text[at..].chars().next()
+    }
+
+    fn prev_word_start_from(&self, from: usize) -> usize {
+        let mut chars = self.text[..from].char_indices().rev().peekable();
+        while chars
+            .peek()
+            .is_some_and(|(_, c)| prompt_word_class(*c) == 0)
+        {
+            chars.next();
+        }
+        let Some((_, first)) = chars.peek().copied() else {
+            return 0;
+        };
+        let class = prompt_word_class(first);
+        let mut start = 0;
+        while let Some((i, c)) = chars.peek().copied() {
+            if prompt_word_class(c) != class {
+                break;
+            }
+            start = i;
+            chars.next();
+        }
+        start
+    }
+
+    fn next_word_start_from(&self, from: usize) -> usize {
+        let mut i = from;
+        let Some(first) = self.char_at(i) else {
+            return self.text.len();
+        };
+        let class = prompt_word_class(first);
+        if class == 0 {
+            while self.char_at(i).is_some_and(|c| prompt_word_class(c) == 0) {
+                i = self.boundary_after(i);
+            }
+            return i;
+        }
+        while self
+            .char_at(i)
+            .is_some_and(|c| prompt_word_class(c) == class)
+        {
+            i = self.boundary_after(i);
+        }
+        while self.char_at(i).is_some_and(|c| prompt_word_class(c) == 0) {
+            i = self.boundary_after(i);
+        }
+        i
+    }
+
+    /// Start of the last character of the current or next word, for Vim's `e`.
+    fn word_end_from(&self, from: usize) -> usize {
+        let mut i = from;
+        while self.char_at(i).is_some_and(|c| prompt_word_class(c) == 0) {
+            i = self.boundary_after(i);
+        }
+        let Some(first) = self.char_at(i) else {
+            return i;
+        };
+        let class = prompt_word_class(first);
+        let mut last = i;
+        while self
+            .char_at(i)
+            .is_some_and(|c| prompt_word_class(c) == class)
+        {
+            last = i;
+            i = self.boundary_after(i);
+        }
+        last
+    }
+
+    fn delete_range(&mut self, range: Range<usize>) -> String {
+        self.save();
+        let removed = self.text.drain(range.clone()).collect();
+        self.cursor = range.start.min(self.text.len());
+        self.anchor = None;
+        removed
+    }
+
+    /// Leave normal mode at a valid insertion point. Vim's `a` moves past the
+    /// character under the cursor; the others put the cursor on a boundary.
+    fn enter_insert(&mut self, kind: char) {
+        self.cursor = match kind {
+            'A' => self.text.len(),
+            'a' => self.boundary_after(self.cursor),
+            'I' => 0,
+            _ => self.cursor,
+        };
+        self.anchor = None;
+        self.typing = false;
+    }
+
+    fn normal_end(&self) -> usize {
+        self.text.char_indices().next_back().map_or(0, |(i, _)| i)
+    }
+
+    fn first_non_whitespace(&self) -> usize {
+        self.text
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map_or(0, |(i, _)| i)
+    }
+
+    fn insert_str_at(&mut self, at: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.save();
+        self.text.insert_str(at, text);
+        self.cursor = at + text.len();
+        self.anchor = None;
+        self.typing = false;
+    }
+
+    fn replace_range(&mut self, range: Range<usize>, with: &str) {
+        self.save();
+        self.text.replace_range(range.clone(), with);
+        self.cursor = range.start + with.len();
+        self.anchor = None;
+        self.typing = false;
+    }
+
+    fn replace_char_at_cursor(&mut self, c: char) -> bool {
+        let start = self.cursor;
+        let end = self.boundary_after(start);
+        if end <= start {
+            return false;
+        }
+        self.save();
+        self.text
+            .replace_range(start..end, c.encode_utf8(&mut [0; 4]));
+        self.cursor = start;
+        self.anchor = None;
+        self.typing = false;
+        true
+    }
+
+    /// Clear the pre-selected rename stem and put normal-mode cursor on a
+    /// character, so `cw` changes the stem instead of the extension dot.
+    fn begin_normal(&mut self) {
+        if let Some(range) = self.selection() {
+            self.cursor = range.start;
+        }
+        self.anchor = None;
+        self.typing = false;
+        if !self.text.is_empty() && self.cursor >= self.text.len() {
+            self.cursor = self.normal_end();
         }
     }
 }
@@ -474,6 +638,18 @@ fn tmux_uses_csi_u() -> bool {
     })
 }
 
+/// Character class for the rename prompt's Vim word motions. Vim treats
+/// punctuation as its own word class, so `cw` on `notes.txt` changes `notes`.
+fn prompt_word_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
 /// Byte offset of the last extension dot, or the name length when the whole
 /// name is the stem (no extension, a dotfile, or a trailing dot).
 fn rename_stem_end(name: &str) -> usize {
@@ -492,11 +668,29 @@ fn rename_stem_end(name: &str) -> usize {
 /// Prompt editing hints for rename, longest first. `draw_prompt_status` picks
 /// the longest one that still leaves room for the filename.
 const RENAME_HINTS: [&str; 5] = [
-    "^H/^L move · ⇧ select · ⌫/Del edit · ^Z undo · ^A/^E start/end · ⇧^S all · ^U/^K kill · ^W word · Enter save · Esc cancel",
-    "^H/^L move · ⇧ select · ⌫/Del edit · ^Z undo · ^A/^E start/end · Enter save · Esc cancel",
-    "^H/^L move · ⇧ select · ^A/^E start/end · ^Z undo · Enter save · Esc",
-    "^H/^L move · ⇧ select · ^Z undo · Enter save · Esc",
-    "Enter save · Esc",
+    "^Y copy · ^H/^L move · ⇧ select · ⌫/Del edit · ^Z undo · ^A/^E start/end · ⇧^S all · ^U/^K kill · ^W word · Esc normal · Enter save · ^C cancel",
+    "^Y copy · ^H/^L move · ⇧ select · ⌫/Del edit · ^Z undo · ^A/^E start/end · Esc normal · Enter save",
+    "^Y copy · ⇧ select · ^A/^E start/end · ^Z undo · Esc normal · Enter save",
+    "^Y copy · ^Z undo · Esc normal · Enter save",
+    "Enter save · Esc normal",
+];
+
+/// Normal-mode hints for the rename prompt. Longest first, like RENAME_HINTS.
+const RENAME_NORMAL_HINTS: [&str; 5] = [
+    "NORMAL · h/l w/b/e 0/^/$ move · v/V visual · x/X delete · d/c/y motion · dd/cc/yy line · p/P paste · r char · u undo · i/a/I/A insert · Enter save",
+    "NORMAL · h/l w/b/e 0/$ move · v visual · x delete · d/c motion · p/P paste · u undo · i/a insert · Enter save",
+    "NORMAL · h/l w/b/e move · v visual · x delete · d/c motion · i/a insert · Enter save",
+    "NORMAL · h/l move · v visual · x delete · i insert · Enter save",
+    "NORMAL · v visual · i insert · Enter save",
+];
+
+/// Visual-mode hints for the rename prompt. Longest first.
+const RENAME_VISUAL_HINTS: [&str; 5] = [
+    "VISUAL · h/l w/b/e 0/^/$ extend · d/x delete · c change · y yank · p/P replace · r char · o swap · v/Esc exit · Enter save · ^C cancel",
+    "VISUAL · h/l w/b/e extend · d/x delete · c change · y yank · p/P replace · r char · v/Esc exit · Enter save",
+    "VISUAL · h/l w/b/e extend · d/x delete · y yank · p/P replace · v/Esc exit · Enter save",
+    "VISUAL · h/l move · d/x delete · y yank · v/Esc exit · Enter save",
+    "VISUAL · v/Esc exit · Enter save",
 ];
 
 /// Help-search editing hints, longest first.
@@ -1065,6 +1259,12 @@ pub struct App {
     /// Set by `mark_set`/`mark_jump` while waiting for the mark key.
     mark_pending: Option<MarkOp>,
     input: Input,
+    /// Vim-style normal mode for rename prompts; Esc enters it, `i`/`a` leave it.
+    prompt_normal: bool,
+    /// Characterwise visual mode inside the rename prompt's normal mode.
+    prompt_visual: bool,
+    prompt_op: Option<char>,
+    prompt_yank: String,
     shell_block: bool,
     /// Shell commands run this session (oldest first, at most 16).
     shell_history: Vec<String>,
@@ -3452,6 +3652,15 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("d / D", "trash / delete (confirm)"),
     ("", "Files"),
     ("r / a", "rename / create"),
+    ("in rename", "Esc normal mode · Ctrl+y copies name"),
+    (
+        "in normal",
+        "h/l w/b/e 0/$ · x · d/c/y · p/P · i/a · v visual",
+    ),
+    (
+        "in visual",
+        "motions extend · d/x · c · y · p/P · r · o · Esc/v exit",
+    ),
     ("A", "bulk create"),
     ("b / B", "bookmarks / add this dir"),
     ("' x", "jump to mark x"),
@@ -3701,6 +3910,10 @@ impl App {
             marks_path,
             mark_pending: None,
             input: Input::default(),
+            prompt_normal: false,
+            prompt_visual: false,
+            prompt_op: None,
+            prompt_yank: String::new(),
             shell_block: false,
             shell_history,
             shell_history_pos: None,
@@ -3915,6 +4128,8 @@ impl App {
     fn start_session_menu(&mut self) {
         self.input.clear();
         self.completions.clear();
+        self.prompt_normal = false;
+        self.prompt_op = None;
         self.mode = Mode::Prompt(Prompt::Session);
     }
 
@@ -4725,11 +4940,15 @@ impl App {
     fn start_create(&mut self) {
         self.input.clear();
         self.completions.clear();
+        self.prompt_normal = false;
+        self.prompt_op = None;
         self.mode = Mode::Prompt(Prompt::Create);
     }
 
     fn start_cd(&mut self) {
         self.input.clear();
+        self.prompt_normal = false;
+        self.prompt_op = None;
         self.mode = Mode::Prompt(Prompt::Cd);
         self.refresh_completions();
     }
@@ -4779,6 +4998,8 @@ impl App {
     fn start_bookmark(&mut self) {
         self.input.clear();
         self.completions.clear();
+        self.prompt_normal = false;
+        self.prompt_op = None;
         self.mode = Mode::Prompt(Prompt::Bookmark);
     }
 
@@ -4790,6 +5011,8 @@ impl App {
             .unwrap_or("root");
         self.input = Input::new(name);
         self.completions.clear();
+        self.prompt_normal = false;
+        self.prompt_op = None;
         self.mode = Mode::Prompt(Prompt::BookmarkName);
     }
 
@@ -5846,6 +6069,8 @@ impl App {
         }
         self.visual = None;
         self.pending_delete = Some(mode);
+        self.prompt_normal = false;
+        self.prompt_op = None;
         self.mode = Mode::Prompt(Prompt::Delete);
     }
 
@@ -6498,6 +6723,8 @@ impl App {
         self.stop_search_job();
         self.input.clear();
         self.completions.clear();
+        self.prompt_normal = false;
+        self.prompt_op = None;
         self.mode = Mode::Prompt(match kind {
             SearchKind::Fd => Prompt::SearchFd,
             SearchKind::Rg => Prompt::SearchRg,
@@ -6509,6 +6736,8 @@ impl App {
         self.completions.clear();
         self.shell_block = block;
         self.shell_history_pos = None;
+        self.prompt_normal = false;
+        self.prompt_op = None;
         self.mode = Mode::Prompt(Prompt::Shell);
     }
 
@@ -7070,6 +7299,375 @@ impl App {
         self.clipboard_set(text + "\n", "text/plain", "copied cell".into());
     }
 
+    fn clamp_prompt_normal(&mut self) {
+        if !self.prompt_normal || self.input.as_str().is_empty() {
+            return;
+        }
+        let end = self.input.normal_end();
+        if self.input.cursor > end {
+            self.input.cursor = end;
+        }
+    }
+
+    fn visual_active(&self) -> bool {
+        self.prompt_normal && self.prompt_visual && self.input.anchor.is_some()
+    }
+
+    /// Characterwise visual selection. Vim's default `selection=inclusive`, so
+    /// the character under the cursor is part of the selection too.
+    fn visual_range(&self) -> Option<Range<usize>> {
+        if !self.visual_active() || self.input.as_str().is_empty() {
+            return None;
+        }
+        let anchor = self.input.anchor?;
+        let start = anchor.min(self.input.cursor);
+        let end = self.input.boundary_after(anchor.max(self.input.cursor));
+        Some(start..end)
+    }
+
+    fn prompt_selection(&self) -> Option<Range<usize>> {
+        if self.visual_active() {
+            self.visual_range()
+        } else {
+            self.input.selection()
+        }
+    }
+
+    fn handle_rename_normal_key(&mut self, p: Prompt, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl {
+            if matches!(key.code, KeyCode::Char('y')) {
+                let selection = self.prompt_selection();
+                let selected = selection.is_some();
+                let text = match selection {
+                    Some(range) => self.input.as_str()[range].to_string(),
+                    None => self.input.as_str().to_string(),
+                };
+                if text.is_empty() {
+                    self.status = "nothing to copy".into();
+                } else {
+                    let msg = if selected {
+                        "copied selection".to_string()
+                    } else {
+                        "copied name".to_string()
+                    };
+                    self.clipboard_set(text, "text/plain", msg);
+                }
+            }
+            self.prompt_op = None;
+            return;
+        }
+        match key.code {
+            KeyCode::Esc if self.visual_active() => {
+                self.prompt_visual = false;
+                self.input.anchor = None;
+            }
+            KeyCode::Esc if self.prompt_op.is_some() => self.prompt_op = None,
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.prompt_normal = false;
+                self.prompt_visual = false;
+                self.prompt_op = None;
+                self.input.clear();
+                self.completions.clear();
+            }
+            KeyCode::Enter => {
+                self.submit(p);
+                self.mode = Mode::Normal;
+                self.prompt_normal = false;
+                self.prompt_visual = false;
+                self.prompt_op = None;
+                self.input.clear();
+                self.completions.clear();
+            }
+            KeyCode::Left => {
+                self.prompt_op = None;
+                self.input.move_left();
+                self.clamp_prompt_normal();
+            }
+            KeyCode::Right => {
+                self.prompt_op = None;
+                let end = self.input.normal_end();
+                if self.input.cursor < end {
+                    self.input.cursor = self.input.next_boundary().unwrap_or(end);
+                }
+            }
+            KeyCode::Home => {
+                self.prompt_op = None;
+                self.input.move_home();
+            }
+            KeyCode::End => {
+                self.prompt_op = None;
+                self.input.cursor = self.input.normal_end();
+            }
+            KeyCode::Backspace if self.visual_active() => self.handle_rename_motion('h'),
+            KeyCode::Delete if self.visual_active() => self.handle_rename_visual_char(p, 'x'),
+            KeyCode::Backspace | KeyCode::Delete => {
+                self.prompt_op = None;
+                self.input.backspace();
+                self.note_prompt_edit(p);
+                self.clamp_prompt_normal();
+            }
+            KeyCode::Char(c) => self.handle_rename_normal_char(p, c),
+            _ => self.prompt_op = None,
+        }
+    }
+
+    fn handle_rename_motion(&mut self, c: char) {
+        match c {
+            'h' => {
+                self.input.move_left();
+                self.clamp_prompt_normal();
+            }
+            'l' => {
+                let end = self.input.normal_end();
+                if self.input.cursor < end {
+                    self.input.cursor = self.input.next_boundary().unwrap_or(end);
+                }
+            }
+            '0' => self.input.cursor = 0,
+            '^' => self.input.cursor = self.input.first_non_whitespace(),
+            '$' => self.input.cursor = self.input.normal_end(),
+            'w' => {
+                self.input.cursor = self
+                    .input
+                    .next_word_start_from(self.input.cursor)
+                    .min(self.input.normal_end())
+            }
+            'b' => self.input.cursor = self.input.prev_word_start_from(self.input.cursor),
+            'e' => self.input.cursor = self.input.word_end_from(self.input.cursor),
+            _ => {}
+        }
+    }
+
+    fn handle_rename_normal_char(&mut self, p: Prompt, c: char) {
+        if self.visual_active() {
+            self.handle_rename_visual_char(p, c);
+            return;
+        }
+        if let Some(op) = self.prompt_op.take() {
+            self.apply_rename_normal_op(p, op, c);
+            return;
+        }
+        match c {
+            'h' | 'l' | '0' | '^' | '$' | 'w' | 'b' | 'e' => self.handle_rename_motion(c),
+            'x' => {
+                if self.input.as_str().is_empty() {
+                    return;
+                }
+                let start = self.input.cursor;
+                let end = self.input.boundary_after(start);
+                if end > start {
+                    self.prompt_yank = self.input.delete_range(start..end);
+                    self.note_prompt_edit(p);
+                    self.clamp_prompt_normal();
+                }
+            }
+            'X' => {
+                if let Some(start) = self.input.prev_boundary() {
+                    self.prompt_yank = self.input.delete_range(start..self.input.cursor);
+                    self.note_prompt_edit(p);
+                    self.clamp_prompt_normal();
+                }
+            }
+            'p' | 'P' => {
+                if self.prompt_yank.is_empty() {
+                    return;
+                }
+                let at = if c == 'p' {
+                    self.input.boundary_after(self.input.cursor)
+                } else {
+                    self.input.cursor
+                };
+                let y = self.prompt_yank.clone();
+                self.input.insert_str_at(at, &y);
+                self.note_prompt_edit(p);
+                self.clamp_prompt_normal();
+            }
+            'u' => {
+                self.input.undo();
+                self.prompt_visual = false;
+                self.input.anchor = None;
+                self.note_prompt_edit(p);
+                self.clamp_prompt_normal();
+            }
+            'i' | 'a' | 'I' | 'A' => {
+                self.input.enter_insert(c);
+                self.prompt_normal = false;
+                self.prompt_visual = false;
+            }
+            'v' => {
+                self.prompt_op = None;
+                self.prompt_visual = true;
+                self.input.anchor = Some(self.input.cursor);
+            }
+            'V' => {
+                self.prompt_op = None;
+                self.prompt_visual = true;
+                self.input.anchor = Some(0);
+                if !self.input.as_str().is_empty() {
+                    self.input.cursor = self.input.normal_end();
+                }
+            }
+            'd' | 'c' | 'y' | 'r' => self.prompt_op = Some(c),
+            _ => {}
+        }
+    }
+
+    fn handle_rename_visual_char(&mut self, p: Prompt, c: char) {
+        if let Some(op) = self.prompt_op.take() {
+            if op == 'r' {
+                self.visual_replace(p, c);
+            }
+            return;
+        }
+        match c {
+            'v' => {
+                self.prompt_visual = false;
+                self.input.anchor = None;
+            }
+            'V' => {
+                self.input.anchor = Some(0);
+                if !self.input.as_str().is_empty() {
+                    self.input.cursor = self.input.normal_end();
+                }
+            }
+            'o' => {
+                if let Some(anchor) = self.input.anchor.replace(self.input.cursor) {
+                    self.input.cursor = anchor;
+                }
+            }
+            'h' | 'l' | '0' | '^' | '$' | 'w' | 'b' | 'e' => self.handle_rename_motion(c),
+            'd' | 'x' | 'X' => self.visual_delete_or_change(p, false),
+            'c' => self.visual_delete_or_change(p, true),
+            'y' => self.visual_yank(),
+            'p' | 'P' => self.visual_paste(p),
+            'r' => self.prompt_op = Some('r'),
+            'i' | 'I' | 'a' | 'A' => self.visual_enter_insert(c == 'a' || c == 'A'),
+            _ => self.prompt_op = None,
+        }
+    }
+
+    fn visual_delete_or_change(&mut self, p: Prompt, change: bool) {
+        if let Some(range) = self.visual_range() {
+            if range.start < range.end {
+                self.prompt_yank = self.input.delete_range(range);
+                self.note_prompt_edit(p);
+            }
+        }
+        self.prompt_visual = false;
+        self.input.anchor = None;
+        self.clamp_prompt_normal();
+        if change {
+            self.prompt_normal = false;
+        }
+    }
+
+    fn visual_yank(&mut self) {
+        if let Some(range) = self.visual_range() {
+            if range.start < range.end {
+                self.prompt_yank = self.input.as_str()[range.clone()].to_string();
+                self.input.cursor = range.start;
+                self.status = "yanked".into();
+            }
+        }
+        self.prompt_visual = false;
+        self.input.anchor = None;
+        self.clamp_prompt_normal();
+    }
+
+    fn visual_paste(&mut self, p: Prompt) {
+        if let Some(range) = self.visual_range() {
+            if !self.prompt_yank.is_empty() {
+                let yanked = self.prompt_yank.clone();
+                self.input.replace_range(range, &yanked);
+                self.note_prompt_edit(p);
+            }
+        }
+        self.prompt_visual = false;
+        self.input.anchor = None;
+        self.clamp_prompt_normal();
+    }
+
+    fn visual_replace(&mut self, p: Prompt, c: char) {
+        if let Some(range) = self.visual_range() {
+            let count = self.input.as_str()[range.clone()].chars().count();
+            if count > 0 {
+                self.input
+                    .replace_range(range, &c.to_string().repeat(count));
+                self.note_prompt_edit(p);
+            }
+        }
+        self.prompt_visual = false;
+        self.input.anchor = None;
+        self.clamp_prompt_normal();
+    }
+
+    fn visual_enter_insert(&mut self, at_end: bool) {
+        if let Some(range) = self.visual_range() {
+            self.input.cursor = if at_end { range.end } else { range.start };
+        }
+        self.input.enter_insert('i');
+        self.prompt_normal = false;
+        self.prompt_visual = false;
+    }
+
+    fn apply_rename_normal_op(&mut self, p: Prompt, op: char, arg: char) {
+        if op == 'r' {
+            if self.input.replace_char_at_cursor(arg) {
+                self.note_prompt_edit(p);
+                self.clamp_prompt_normal();
+            }
+            return;
+        }
+        let Some(range) = self.rename_normal_range(op, arg) else {
+            return;
+        };
+        if op == 'y' {
+            if range.start < range.end {
+                self.prompt_yank = self.input.as_str()[range.clone()].to_string();
+                self.status = "yanked".into();
+            }
+            return;
+        }
+        if range.start < range.end {
+            self.prompt_yank = self.input.delete_range(range);
+            self.note_prompt_edit(p);
+        }
+        self.clamp_prompt_normal();
+        if op == 'c' {
+            self.prompt_normal = false;
+        }
+    }
+
+    fn rename_normal_range(&self, op: char, arg: char) -> Option<Range<usize>> {
+        let cur = self.input.cursor;
+        let len = self.input.as_str().len();
+        let end = self.input.normal_end();
+        match arg {
+            'h' => (cur > 0).then(|| self.input.prev_boundary().unwrap_or(0)..cur),
+            'l' => (cur < len).then(|| cur..self.input.boundary_after(cur)),
+            '0' => Some(0..cur),
+            '^' => {
+                let first = self.input.first_non_whitespace();
+                Some(first.min(cur)..first.max(cur))
+            }
+            '$' => (cur <= end).then_some(cur..len),
+            'w' => Some(cur..self.input.next_word_start_from(cur).min(len)),
+            'b' => Some(self.input.prev_word_start_from(cur)..cur),
+            'e' => (cur < len).then(|| {
+                cur..self
+                    .input
+                    .boundary_after(self.input.word_end_from(cur))
+                    .min(len)
+            }),
+            'd' if op == 'd' => Some(0..len),
+            'c' if op == 'c' => Some(0..len),
+            'y' if op == 'y' => Some(0..len),
+            _ => None,
+        }
+    }
+
     // ─────────────── input ───────────────
 
     fn handle_key(&mut self, key: KeyEvent, term: &mut DefaultTerminal) -> io::Result<bool> {
@@ -7203,6 +7801,8 @@ impl App {
             Mode::Prompt(p) => {
                 if ctrl_c {
                     self.mode = Mode::Normal;
+                    self.prompt_normal = false;
+                    self.prompt_op = None;
                     self.input.clear();
                     self.completions.clear();
                     self.pending_delete = None;
@@ -7223,6 +7823,8 @@ impl App {
                         self.confirm_session_delete();
                     } else {
                         self.pending_session_delete = None;
+                        self.prompt_normal = false;
+                        self.prompt_op = None;
                         self.mode = Mode::Prompt(Prompt::SessionLoad);
                         self.refresh_completions();
                     }
@@ -7232,10 +7834,14 @@ impl App {
                     match key.code {
                         KeyCode::Char('s') => {
                             self.input.clear();
+                            self.prompt_normal = false;
+                            self.prompt_op = None;
                             self.mode = Mode::Prompt(Prompt::SessionSave);
                         }
                         KeyCode::Char('l') => {
                             self.input.clear();
+                            self.prompt_normal = false;
+                            self.prompt_op = None;
                             self.mode = Mode::Prompt(Prompt::SessionLoad);
                             // Show every saved session immediately, so `l`
                             // doubles as the session list.
@@ -7251,9 +7857,21 @@ impl App {
                 }
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                if matches!(p, Prompt::Rename | Prompt::TabRename) && self.prompt_normal {
+                    self.handle_rename_normal_key(p, key);
+                    return Ok(false);
+                }
                 match key.code {
+                    KeyCode::Esc if matches!(p, Prompt::Rename | Prompt::TabRename) => {
+                        self.prompt_normal = true;
+                        self.prompt_visual = false;
+                        self.prompt_op = None;
+                        self.input.begin_normal();
+                    }
                     KeyCode::Esc => {
                         self.mode = Mode::Normal;
+                        self.prompt_normal = false;
+                        self.prompt_op = None;
                         self.input.clear();
                         self.completions.clear();
                     }
@@ -7266,6 +7884,8 @@ impl App {
                             self.submit(p);
                         }
                         self.mode = Mode::Normal;
+                        self.prompt_normal = false;
+                        self.prompt_op = None;
                         self.input.clear();
                         self.completions.clear();
                     }
@@ -7305,6 +7925,22 @@ impl App {
                         if ctrl && p == Prompt::SessionLoad && !self.completions.is_empty() =>
                     {
                         self.start_session_delete()
+                    }
+                    KeyCode::Char('y')
+                        if ctrl && matches!(p, Prompt::Rename | Prompt::TabRename) =>
+                    {
+                        let selected = self.input.selection().is_some();
+                        let text = self.input.copy_text().to_string();
+                        if text.is_empty() {
+                            self.status = "nothing to copy".into();
+                        } else {
+                            let msg = if selected {
+                                "copied selection".to_string()
+                            } else {
+                                "copied name".to_string()
+                            };
+                            self.clipboard_set(text, "text/plain", msg);
+                        }
                     }
                     KeyCode::Char(c) if ctrl => {
                         apply_ctrl_edit(&mut self.input, c, shift);
@@ -7648,6 +8284,8 @@ impl App {
                     self.rename_in_editor(term);
                 } else if let Some(e) = self.current() {
                     self.input = Input::rename(&e.name);
+                    self.prompt_normal = false;
+                    self.prompt_op = None;
                     self.mode = Mode::Prompt(Prompt::Rename);
                 }
             }
@@ -7711,6 +8349,8 @@ impl App {
                         .clone()
                         .unwrap_or_else(|| self.tab_label(self.tab_index)),
                 );
+                self.prompt_normal = false;
+                self.prompt_op = None;
                 self.mode = Mode::Prompt(Prompt::TabRename);
             }
             Action::CloseTab => self.close_tab(),
@@ -8251,7 +8891,8 @@ impl App {
                     .as_ref()
                     .map(|p| &p.input)
                     .unwrap_or(&self.input);
-                self.draw_input_status(f, rows[1], &prefix, hint, input);
+                let selection = input.selection();
+                self.draw_input_status(f, rows[1], &prefix, hint, input, selection);
             }
             _ => f.render_widget(Paragraph::new(text).style(status_style), rows[1]),
         }
@@ -8744,7 +9385,7 @@ impl App {
     /// Prefix for the active prompt, from Yazi's `[input]` titles.
     fn prompt_prefix(&self, p: Prompt) -> String {
         let input = &self.config.input;
-        match p {
+        let prefix = match p {
             Prompt::Create => {
                 let dir = self.input.as_str().trim_end().ends_with('/');
                 title_prefix(&input.create_title[usize::from(dir)])
@@ -8761,6 +9402,13 @@ impl App {
             Prompt::SessionSave | Prompt::SessionLoad => "session name: ".into(),
             Prompt::SessionDelete => String::new(),
             Prompt::Delete => String::new(),
+        };
+        if self.visual_active() && matches!(p, Prompt::Rename | Prompt::TabRename) {
+            format!("{} [visual]: ", prefix.trim_end_matches(": "))
+        } else if self.prompt_normal && matches!(p, Prompt::Rename | Prompt::TabRename) {
+            format!("{} [normal]: ", prefix.trim_end_matches(": "))
+        } else {
+            prefix
         }
     }
 
@@ -8775,9 +9423,19 @@ impl App {
                 (!keys.is_empty()).then(|| format!("keys: {keys}"))
             })
             .flatten();
-        let hint = if matches!(p, Prompt::Rename | Prompt::TabRename) {
-            RENAME_HINTS
-                .into_iter()
+        let hint = if !self.status.is_empty() {
+            Some(self.status.as_str())
+        } else if matches!(p, Prompt::Rename | Prompt::TabRename) {
+            let hints: &[&str] = if self.visual_active() {
+                &RENAME_VISUAL_HINTS
+            } else if self.prompt_normal {
+                &RENAME_NORMAL_HINTS
+            } else {
+                &RENAME_HINTS
+            };
+            hints
+                .iter()
+                .copied()
                 .find(|hint| Span::raw(*hint).width() + 16 <= avail)
         } else if p == Prompt::SessionLoad {
             (!self.completions.is_empty()).then_some("J/K move · Enter load · Ctrl+d delete")
@@ -8786,7 +9444,8 @@ impl App {
         } else {
             None
         };
-        self.draw_input_status(f, area, &prefix, hint, &self.input);
+        let selection = self.prompt_selection();
+        self.draw_input_status(f, area, &prefix, hint, &self.input, selection);
     }
 
     /// Render the help search line with the same editing affordances as the
@@ -8802,7 +9461,8 @@ impl App {
         let hint = HELP_SEARCH_HINTS
             .into_iter()
             .find(|hint| Span::raw(*hint).width() + 12 <= avail);
-        self.draw_input_status(f, area, &prefix, hint, &self.input);
+        let selection = self.input.selection();
+        self.draw_input_status(f, area, &prefix, hint, &self.input, selection);
     }
 
     /// Render a label and editable buffer, highlighting the selection and
@@ -8814,6 +9474,7 @@ impl App {
         prefix: &str,
         hint: Option<&str>,
         input: &Input,
+        selection: Option<Range<usize>>,
     ) {
         let prefix_w = Span::raw(prefix).width();
         if prefix_w >= area.width as usize {
@@ -8835,7 +9496,7 @@ impl App {
 
         let mut spans = vec![Span::raw(prefix)];
         let mut pos = start;
-        if let Some(sel) = input.selection() {
+        if let Some(sel) = selection {
             let sel_start = sel.start.max(start).min(end);
             let sel_end = sel.end.min(end).max(sel_start);
             if sel_start > pos {
@@ -9864,6 +10525,65 @@ mod tests {
         let input = Input::rename(".bashrc");
         assert_eq!(input.cursor, 7);
         assert_eq!(input.selection(), Some(0..7));
+    }
+
+    #[test]
+    fn prompt_copy_text_uses_selection_or_whole_buffer() {
+        let input = Input::rename("notes.txt");
+        assert_eq!(input.copy_text(), "notes");
+
+        let input = Input::new("notes.txt");
+        assert_eq!(input.copy_text(), "notes.txt");
+
+        let mut input = Input::rename("notes.txt");
+        input.select_all();
+        assert_eq!(input.copy_text(), "notes.txt");
+
+        let input = Input::rename(".bashrc");
+        assert_eq!(input.copy_text(), ".bashrc");
+    }
+
+    #[test]
+    fn rename_normal_collapses_stem_selection_to_the_start() {
+        let mut input = Input::rename("notes.txt");
+        input.begin_normal();
+        assert_eq!(input.selection(), None);
+        assert_eq!(input.cursor, 0);
+    }
+
+    #[test]
+    fn rename_normal_word_motions_stop_at_punctuation() {
+        let input = Input::new("notes.txt");
+        assert_eq!(input.next_word_start_from(0), 5);
+        assert_eq!(input.next_word_start_from(5), 6);
+        assert_eq!(input.word_end_from(0), 4);
+        assert_eq!(input.word_end_from(5), 5);
+        assert_eq!(input.prev_word_start_from(6), 5);
+        assert_eq!(input.prev_word_start_from(9), 6);
+    }
+
+    #[test]
+    fn rename_normal_delete_insert_and_replace() {
+        let mut input = Input::rename("notes.txt");
+        input.begin_normal();
+        let removed = input.delete_range(0..5);
+        assert_eq!(removed, "notes");
+        assert_eq!(input.as_str(), ".txt");
+        input.insert_str_at(0, "draft");
+        assert_eq!(input.as_str(), "draft.txt");
+        input.cursor = 0;
+        assert!(input.replace_char_at_cursor('D'));
+        assert_eq!(input.as_str(), "Draft.txt");
+    }
+
+    #[test]
+    fn rename_normal_replace_range_keeps_the_cursor_at_the_end() {
+        let mut input = Input::rename("notes.txt");
+        input.begin_normal();
+        input.replace_range(0..5, "draft");
+        assert_eq!(input.as_str(), "draft.txt");
+        assert_eq!(input.cursor, 5);
+        assert_eq!(input.selection(), None);
     }
 
     #[test]

@@ -201,6 +201,25 @@ overlay opens, so typing replaces it. `Enter` applies chmod to every target and
 records the old modes for `u`; `Esc` closes without changes. The field uses the
 same editing keys as prompts, including `Ctrl+Z` to undo an edit.
 
+In the `r` rename prompt, `Ctrl+y` copies the prompt text to the clipboard. It
+copies the selected span when there is one; rename starts with the stem
+selected, so the first `Ctrl+y` copies the filename without its extension. Move
+the cursor or enter normal mode to clear the selection and copy the whole edited
+name instead.
+
+`Esc` in the rename prompt enters a Vim-style normal mode. The supported keys
+are `h`, `l`, `w`, `b`, `e`, `0`/`^`, and `$` for movement; `x`/`X` to delete;
+`d`/`c`/`y` followed by a motion (`dw`, `cw`, `de`, `d$`, `dd`, and so on);
+`p`/`P` to paste the last deleted or yanked text; `r` plus a character to
+replace; and `i`, `a`, `I`, or `A` to return to insert mode.
+
+`v` starts a characterwise visual selection and `V` selects the whole name.
+Motions extend the selection, and `d`/`x`, `c`, `y`, `p`/`P`, and `r` operate on
+it; `o` swaps the ends, and `i`/`a` insert at the start/end of the selection.
+`Esc` or `v` leaves visual mode. `Enter` saves, `Ctrl+c` cancels at any point,
+and `Esc` in normal mode clears a pending operator first and otherwise cancels
+the prompt.
+
 ## Picker mode
 
 nnnyaz can act as a file picker, like nnn's `-p` or Yazi's `--chooser-file`.

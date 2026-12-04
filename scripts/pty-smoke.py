@@ -33,12 +33,14 @@ def strip_ansi(data):
 
 
 class Session:
-    def __init__(self, argv, cwd, home):
+    def __init__(self, argv, cwd, home, env=None):
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(cwd)
             os.environ["HOME"] = home
             os.environ["TERM"] = "xterm-256color"
+            for key, value in (env or {}).items():
+                os.environ[key] = value
             os.execv(argv[0], argv)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
 
@@ -145,6 +147,93 @@ def test_delete_confirmation(bin_path, root):
     print("  delete confirmation accepts LF Enter: ok")
 
 
+def test_rename_copy(bin_path, root):
+    cwd = os.path.join(root, "rename-work")
+    home = os.path.join(root, "rename-home")
+    bindir = os.path.join(home, "bin")
+    os.makedirs(cwd)
+    os.makedirs(bindir)
+    with open(os.path.join(cwd, "notes.txt"), "w") as handle:
+        handle.write("notes")
+
+    # Wayland's wl-copy is a simple stdin sink here, so the pty can verify the
+    # exact clipboard payload without touching a real clipboard.
+    fake = os.path.join(bindir, "wl-copy")
+    with open(fake, "w") as handle:
+        handle.write('#!/bin/sh\ncat > "$HOME/clipboard.txt"\n')
+    os.chmod(fake, 0o755)
+    env = {
+        "PATH": bindir + os.pathsep + os.environ["PATH"],
+        "WAYLAND_DISPLAY": "pty-test",
+    }
+
+    session = Session([bin_path], cwd, home, env)
+    try:
+        session.wait_for("1/1")
+        session.send_and_wait(b"r", "rename: notes.txt")
+        session.send_and_wait(b"\x19", "copied selection")
+        session.press(b"\x1b")
+    finally:
+        session.close()
+    with open(os.path.join(home, "clipboard.txt"), "rb") as handle:
+        copied = handle.read()
+    assert copied == b"notes", copied
+    print("  rename Ctrl+y copies selected stem: ok")
+
+
+def test_rename_normal_mode(bin_path, root):
+    cwd = os.path.join(root, "normal-work")
+    home = os.path.join(root, "normal-home")
+    os.makedirs(cwd)
+    os.makedirs(os.path.join(home, ".config", "nnnyaz"))
+    with open(os.path.join(cwd, "notes.txt"), "w") as handle:
+        handle.write("notes")
+
+    session = Session([bin_path], cwd, home)
+    try:
+        session.wait_for("1/1")
+        session.send_and_wait(b"r", "rename: notes.txt")
+        session.send_and_wait(b"\x1b", "[normal]")
+        # cw changes the word under the cursor, then Enter saves. The
+        # extension stays because punctuation is its own word class.
+        session.press(b"cw")
+        session.press(b"draft")
+        session.press(b"\r")
+    finally:
+        session.close()
+    renamed = os.path.join(cwd, "draft.txt")
+    assert os.path.exists(renamed), os.listdir(cwd)
+    print("  rename Esc normal mode + cw: ok")
+
+
+def test_rename_visual_mode(bin_path, root):
+    cwd = os.path.join(root, "visual-work")
+    home = os.path.join(root, "visual-home")
+    os.makedirs(cwd)
+    os.makedirs(os.path.join(home, ".config", "nnnyaz"))
+    with open(os.path.join(cwd, "notes.txt"), "w") as handle:
+        handle.write("notes")
+
+    session = Session([bin_path], cwd, home)
+    try:
+        session.wait_for("1/1")
+        session.send_and_wait(b"r", "rename: notes.txt")
+        session.send_and_wait(b"\x1b", "[normal]")
+        session.send_and_wait(b"v", "VISUAL")
+        # `e` extends the selection through the end of "notes", so `d` leaves
+        # the extension. Then insert a replacement stem and save.
+        session.press(b"e")
+        session.press(b"d")
+        session.press(b"i")
+        session.press(b"draft")
+        session.press(b"\r")
+    finally:
+        session.close()
+    renamed = os.path.join(cwd, "draft.txt")
+    assert os.path.exists(renamed), os.listdir(cwd)
+    print("  rename visual mode selects and deletes: ok")
+
+
 def main():
     bin_path = binary()
     if not os.path.exists(bin_path):
@@ -161,6 +250,9 @@ def main():
         test_help_search(bin_path, cwd, home)
         test_picker(bin_path, cwd, home)
         test_delete_confirmation(bin_path, root)
+        test_rename_copy(bin_path, root)
+        test_rename_normal_mode(bin_path, root)
+        test_rename_visual_mode(bin_path, root)
     print("all pty checks passed")
 
 

@@ -15,6 +15,12 @@ All notable changes to nnnyaz are documented here. The format follows
   updates the XDG default on Linux.
 - `u` undo history for copy, move, rename, trash, symlink/hardlink, and chmod.
   Partial undos stay on the stack and never overwrite an existing destination.
+- `Ctrl+y` in the rename prompt copies the selected text, or the whole edited
+  name when nothing is selected, to the clipboard.
+- `Esc` in the rename prompt enters a Vim-style normal mode with common
+  motions, `d`/`c`/`y` operators, `p`/`P`, `r`, `u`, and `i`/`a`/`I`/`A`.
+  `v`/`V` start a visual selection that the same motions extend and the
+  operators act on. `Esc` again or `Ctrl+c` cancels; Enter still saves.
 
 ### Fixed
 
