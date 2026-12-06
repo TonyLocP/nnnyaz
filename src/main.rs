@@ -21,8 +21,17 @@ fn main() -> io::Result<()> {
     let mut app = app::App::new(config::load())?;
     let saved_stdout = app.redirect_stdout_for_chooser();
     let protocol = detect_protocol();
-    let font = probe_cell_size().unwrap_or((8, 16));
-    let shm = protocol == preview::ImageProtocol::Kitty && probe_shm();
+    // Terminal cell-size and shared-memory probes wait for replies that a
+    // nested pty (for example Neovim's `:terminal`) never sends. Skip them
+    // entirely when image previews are off; the font is only used to size
+    // images.
+    let (font, shm) = if protocol == preview::ImageProtocol::None {
+        ((8, 16), false)
+    } else {
+        let font = probe_cell_size().unwrap_or((8, 16));
+        let shm = protocol == preview::ImageProtocol::Kitty && probe_shm();
+        (font, shm)
+    };
     if std::env::var_os("NNNYAZ_DEBUG").is_some() {
         eprintln!(
             "nnnyaz: protocol={protocol:?} font={font:?} shm={shm} term={:?} tmux={} client_term={:?}",
@@ -171,6 +180,9 @@ fn probe_graphics() -> io::Result<()> {
 /// afterwards (a no-op when the terminal already unlinked it).
 #[cfg(target_os = "linux")]
 fn probe_shm() -> bool {
+    if nested_terminal() {
+        return false;
+    }
     use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
     use rustix::{
         event::{poll, PollFd, PollFlags},
@@ -201,7 +213,7 @@ fn probe_shm() -> bool {
     let fd = stdin.as_fd();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 512];
-    let deadline = Instant::now() + Duration::from_millis(800);
+    let deadline = Instant::now() + Duration::from_millis(250);
     loop {
         let remain = deadline.saturating_duration_since(Instant::now());
         if remain.is_zero() {
@@ -234,6 +246,13 @@ fn probe_shm() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn probe_shm() -> bool {
     false
+}
+
+/// True inside a terminal job started by Neovim. The job gets a nested pty that
+/// cannot answer terminal capability queries (cell size, DA1, shared-memory
+/// graphics), so probing only wastes startup time.
+fn nested_terminal() -> bool {
+    std::env::var_os("NVIM").is_some()
 }
 
 /// Decide which graphics protocol the terminal speaks. An explicit
@@ -306,6 +325,11 @@ fn sixel_supported() -> bool {
             .is_some_and(term_implies_sixel)
     {
         return true;
+    }
+    // A nested pty (Neovim's `:terminal`) never answers DA1, so don't wait for
+    // it.
+    if nested_terminal() {
+        return false;
     }
     let reply = query_terminal(b"\x1b[c", 500, b'c');
     da1_has_sixel(&reply)
@@ -400,7 +424,7 @@ fn winsize_cell_size() -> Option<(u16, u16)> {
     use std::os::fd::AsFd;
     let stdin = std::io::stdin();
     let mut last = None;
-    for _ in 0..20 {
+    for _ in 0..8 {
         if let Ok(ws) = rustix::termios::tcgetwinsize(stdin.as_fd()) {
             let (cols, rows) = (ws.ws_col, ws.ws_row);
             let (xpix, ypix) = (ws.ws_xpixel, ws.ws_ypixel);
@@ -414,7 +438,7 @@ fn winsize_cell_size() -> Option<(u16, u16)> {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     }
     last
 }
@@ -425,6 +449,9 @@ fn winsize_cell_size() -> Option<(u16, u16)> {
 /// (`ESC[18t`). The `ESC[16t` cell query is a last resort because some
 /// terminals report it at a different scale.
 fn probe_cell_size() -> Option<(u16, u16)> {
+    if nested_terminal() {
+        return None;
+    }
     if preview::tmux_active() {
         if let Some(v) = tmux_cell_size() {
             return Some(v);

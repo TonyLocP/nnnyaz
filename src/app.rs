@@ -3768,6 +3768,24 @@ fn help_next_match(matches: &[usize], current: Option<usize>, forward: bool) -> 
     Some(next)
 }
 
+/// Resolve a starting path. A directory is used as-is; a file starts the
+/// browser in its parent directory and returns the file name to focus on first
+/// reload. This mirrors Yazi's `yazi path/to/file` behavior.
+fn start_directory_and_focus(start: PathBuf) -> io::Result<(PathBuf, Option<String>)> {
+    let start = fs::canonicalize(start)?;
+    if start.is_dir() {
+        return Ok((start, None));
+    }
+    let focus = start
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let parent = start
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    Ok((parent, focus))
+}
+
 impl App {
     pub fn new(loaded: config::Loaded) -> io::Result<Self> {
         let cli = parse_cli(env::args_os().skip(1))
@@ -3837,7 +3855,9 @@ impl App {
             }
             (None, None) => env::current_dir()?,
         };
-        let cwd = fs::canonicalize(start)?;
+        // A file argument starts in its parent directory with the cursor on the
+        // file, like Yazi and yazi.nvim. Directories keep their old behavior.
+        let (cwd, initial_focus) = start_directory_and_focus(start)?;
         let status = warnings.join(" · ");
         let mgr = config.mgr;
         let show_hidden = mgr.show_hidden || cli.show_hidden;
@@ -3924,7 +3944,7 @@ impl App {
             help_query: String::new(),
             help_match: None,
             help_search: false,
-            focus: None,
+            focus: initial_focus,
             page: 10,
             scroll_lines: cli.scroll_lines.unwrap_or(1),
             lock_after: cli.lock_after,
@@ -10121,6 +10141,23 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn file_start_path_uses_parent_directory_and_focus() {
+        let dir = tmp_dir("start-file");
+        let file = dir.join("picked.txt");
+        fs::write(&file, b"hello").unwrap();
+
+        let (cwd, focus) = start_directory_and_focus(file).unwrap();
+        assert_eq!(cwd, fs::canonicalize(&dir).unwrap());
+        assert_eq!(focus.as_deref(), Some("picked.txt"));
+
+        let (cwd, focus) = start_directory_and_focus(dir.clone()).unwrap();
+        assert_eq!(cwd, fs::canonicalize(&dir).unwrap());
+        assert_eq!(focus, None);
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

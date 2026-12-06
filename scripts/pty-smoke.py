@@ -126,6 +126,28 @@ def test_picker(bin_path, cwd, home):
     print("  picker Enter writes hovered path: ok")
 
 
+def test_file_argument_starts_on_file(bin_path, root):
+    cwd = os.path.join(root, "file-work")
+    home = os.path.join(root, "file-home")
+    os.makedirs(cwd)
+    os.makedirs(os.path.join(home, ".config", "nnnyaz"))
+    for name in ("a.txt", "b.txt"):
+        with open(os.path.join(cwd, name), "w") as handle:
+            handle.write(name)
+
+    chosen = os.path.join(root, "file-chosen.txt")
+    session = Session([bin_path, "-p", chosen, os.path.join(cwd, "b.txt")], cwd, home)
+    try:
+        session.wait_for("2/2")
+        session.press(b"\r")
+    finally:
+        session.close()
+    with open(chosen, "rb") as handle:
+        data = handle.read().decode()
+    assert data.rstrip("\n") == os.path.join(cwd, "b.txt"), data
+    print("  file argument focuses its parent entry: ok")
+
+
 def test_delete_confirmation(bin_path, root):
     cwd = os.path.join(root, "delete-work")
     home = os.path.join(root, "delete-home")
@@ -249,6 +271,7 @@ def main():
         print(f"pty smoke test: {bin_path}")
         test_help_search(bin_path, cwd, home)
         test_picker(bin_path, cwd, home)
+        test_file_argument_starts_on_file(bin_path, root)
         test_delete_confirmation(bin_path, root)
         test_rename_copy(bin_path, root)
         test_rename_normal_mode(bin_path, root)

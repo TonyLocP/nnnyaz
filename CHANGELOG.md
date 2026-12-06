@@ -8,6 +8,11 @@ All notable changes to nnnyaz are documented here. The format follows
 
 ### Added
 
+- A Neovim plugin (`lua/nnnyaz/init.lua` and `plugin/nnnyaz.lua`) that opens
+  nnnyaz in a floating terminal, supports `:Nnnyaz`, `:Nnnyaz cwd`, and
+  `:Nnnyaz toggle`, and opens picks in splits, tabs, or the quickfix list.
+- A path argument that names a file now starts in its parent directory with the
+  cursor on that file, matching Yazi and yazi.nvim.
 - `<A-p>` properties/chmod overlay with an editable octal mode for the hovered
   entry or selection, undoable with `u`.
 - `<A-d>` default-app menu built from configured openers. It writes first-match
@@ -24,6 +29,13 @@ All notable changes to nnnyaz are documented here. The format follows
 
 ### Fixed
 
+- Neovim launches no longer stall for about two seconds waiting for terminal
+  cell-size and graphics replies. nnnyaz skips those probes in a nested pty
+  (Neovim's `:terminal`), and it skips the font and shared-memory probes
+  entirely when image previews are disabled.
+- The Neovim plugin disables image previews by default, because Neovim's
+  terminal does not render kitty or sixel graphics. Set `image_previews = true`
+  to opt back in when graphics passthrough is available.
 - `<A-d>` default-app changes keep utility openers such as `open`, `reveal`, and
   `set-wallpaper` from the rule they override, so they remain in `O`/`Shift+O`.
 - The open-with menu shows opener descriptions such as `Doom Emacs` instead of
