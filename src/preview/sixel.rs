@@ -299,26 +299,39 @@ fn wrap_tmux(inner: &[u8], is_tmux: bool) -> Vec<u8> {
 }
 
 /// Paint a ready sixel at `rect` (cell coordinates), saving and restoring the
-/// text cursor so ratatui's cursor tracking stays valid.
+/// text cursor so ratatui's cursor tracking stays valid. In Neovim's terminal
+/// the image is relayed to the outer terminal instead of the pty.
 pub fn draw(rect: Rect, data: &[u8]) -> io::Result<()> {
+    let mut seq = Vec::with_capacity(data.len() + 32);
+    seq.extend_from_slice(b"\x1b7");
+    seq.extend_from_slice(format!("\x1b[{};{}H", rect.y + 1, rect.x + 1).as_bytes());
+    seq.extend_from_slice(data);
+    seq.extend_from_slice(b"\x1b8");
+    if super::relay::write_bytes(&seq) {
+        return Ok(());
+    }
     let mut out = io::stdout().lock();
-    out.write_all(b"\x1b7")?;
-    write!(out, "\x1b[{};{}H", rect.y + 1, rect.x + 1)?;
-    out.write_all(data)?;
-    out.write_all(b"\x1b8")?;
+    out.write_all(&seq)?;
     out.flush()
 }
 
 /// Erase a previously painted sixel by writing spaces over its cells. Foot
 /// (and other sixel terminals) drop the image when the cells are overwritten.
 pub fn clear(rect: Rect) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    out.write_all(b"\x1b7\x1b[0m")?;
     let spaces = " ".repeat(rect.width as usize);
+    let mut seq = Vec::with_capacity(64 + rect.height as usize * (spaces.len() + 12));
+    seq.extend_from_slice(b"\x1b7\x1b[0m");
     for y in rect.y..rect.y + rect.height {
-        write!(out, "\x1b[{};{}H{}", y + 1, rect.x + 1, spaces)?;
+        seq.extend_from_slice(
+            format!("\x1b[{};{}H{}", y + 1, rect.x + 1, spaces).as_bytes(),
+        );
     }
-    out.write_all(b"\x1b8")?;
+    seq.extend_from_slice(b"\x1b8");
+    if super::relay::write_bytes(&seq) {
+        return Ok(());
+    }
+    let mut out = io::stdout().lock();
+    out.write_all(&seq)?;
     out.flush()
 }
 

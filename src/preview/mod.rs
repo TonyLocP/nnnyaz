@@ -2,6 +2,7 @@ pub mod detect;
 pub mod hex;
 pub mod kitty;
 pub mod media;
+pub mod relay;
 pub mod shm;
 pub mod sixel;
 pub mod text;
@@ -185,8 +186,10 @@ impl Preview {
     pub fn configure(&mut self, protocol: ImageProtocol, font: (u16, u16), shm: bool) {
         self.protocol = protocol;
         self.font = font;
-        self.is_tmux = tmux_active();
-        self.shm = shm;
+        // The plugin wraps forwarded frames for tmux itself, so the relay
+        // stream carries plain kitty APC sequences.
+        self.is_tmux = tmux_active() && !relay::is_active();
+        self.shm = shm && !relay::is_active();
     }
 
     pub fn protocol(&self) -> ImageProtocol {

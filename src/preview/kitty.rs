@@ -777,6 +777,9 @@ pub fn encode_shm(img: &DynamicImage, id: u32, is_tmux: bool) -> Option<String> 
 
 /// Write a single APC sequence as its own write.
 pub fn stream_seq(seq: &str) {
+    if super::relay::write(seq) {
+        return;
+    }
     let mut out = io::stdout().lock();
     let _ = out.write_all(seq.as_bytes());
     let _ = out.flush();
@@ -785,6 +788,12 @@ pub fn stream_seq(seq: &str) {
 /// Write every chunk as its own write syscall. Concatenating them back into
 /// one giant write is exactly the form tmux drops, so this must stay per-chunk.
 pub fn stream_chunks(chunks: &[String]) {
+    if super::relay::is_active() {
+        for c in chunks {
+            super::relay::write(c);
+        }
+        return;
+    }
     let mut out = io::stdout().lock();
     for c in chunks {
         let _ = out.write_all(c.as_bytes());
@@ -804,7 +813,11 @@ pub fn delete_seq(id: u32, is_tmux: bool) -> String {
 
 /// Tell the terminal to free a previous image id.
 pub fn stream_delete(id: u32, is_tmux: bool) {
-    let _ = io::stdout().write_all(delete_seq(id, is_tmux).as_bytes());
+    let seq = delete_seq(id, is_tmux);
+    if super::relay::write(&seq) {
+        return;
+    }
+    let _ = io::stdout().write_all(seq.as_bytes());
     let _ = io::stdout().flush();
 }
 
@@ -910,6 +923,7 @@ impl KittyState {
                     if shm {
                         if let Some(seq) = encode_shm(&fitted, id, is_tmux) {
                             stream_seq(&seq);
+                            super::relay::wait_ack(id);
                             target.fetch_max(gen, Ordering::SeqCst);
                             if debug {
                                 eprintln!(
@@ -924,6 +938,7 @@ impl KittyState {
                     }
                     let chunks = encode_chunks(&fitted, id, is_tmux);
                     stream_chunks(&chunks);
+                    super::relay::wait_ack(id);
                     target.fetch_max(gen, Ordering::SeqCst);
                     if debug {
                         eprintln!(

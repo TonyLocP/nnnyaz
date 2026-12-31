@@ -20,16 +20,35 @@ fn main() -> io::Result<()> {
     }
     let mut app = app::App::new(config::load())?;
     let saved_stdout = app.redirect_stdout_for_chooser();
-    let protocol = detect_protocol();
+    // When the Neovim plugin provides a graphics relay, image frames go over
+    // that socket instead of the pty, which drops kitty graphics data.
+    let relay = preview::relay::init();
+    let protocol = if relay {
+        // The plugin picks kitty or sixel for the outer terminal.
+        let requested = std::env::var("NNNYAZ_IMAGE_PROTOCOL")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if requested == "sixel" {
+            preview::ImageProtocol::Sixel
+        } else {
+            preview::ImageProtocol::Kitty
+        }
+    } else if preview::relay::requested() {
+        preview::ImageProtocol::None
+    } else {
+        detect_protocol()
+    };
     // Terminal cell-size and shared-memory probes wait for replies that a
     // nested pty (for example Neovim's `:terminal`) never sends. Skip them
     // entirely when image previews are off; the font is only used to size
-    // images.
+    // images. A relay also supplies the cell size and never uses shared memory.
     let (font, shm) = if protocol == preview::ImageProtocol::None {
         ((8, 16), false)
     } else {
-        let font = probe_cell_size().unwrap_or((8, 16));
-        let shm = protocol == preview::ImageProtocol::Kitty && probe_shm();
+        let font = preview::relay::cell_size()
+            .or_else(probe_cell_size)
+            .unwrap_or((8, 16));
+        let shm = protocol == preview::ImageProtocol::Kitty && !relay && probe_shm();
         (font, shm)
     };
     if std::env::var_os("NNNYAZ_DEBUG").is_some() {

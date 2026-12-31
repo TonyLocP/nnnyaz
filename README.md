@@ -25,8 +25,9 @@ an `open with` menu. Configuration is declarative TOML, with an optional
 - Yazi-compatible `keymap.toml`, `[opener]`/`[open]` rules, sessions, and
   `[help]`/`[which]` configuration
 - Picker mode (`--chooser-file` / `-p`, `-0`) for shell pipelines
-- Neovim plugin that opens nnnyaz in a floating terminal and routes selections
-  to buffers, splits, tabs, or the quickfix list
+- Neovim plugin ([nnnyaz.nvim](https://github.com/TonyLocP/nnnyaz.nvim)) that
+  opens nnnyaz in a floating terminal with image previews and opens selections
+  in Neovim
 - TOML configuration plus an optional `init.lua` API
 
 ## Install
@@ -136,51 +137,14 @@ the list. Enter loads the highlighted session, and `Ctrl+d` deletes it after a
 
 ## Neovim plugin
 
-The repository itself is also a Neovim plugin. It opens nnnyaz in a floating
-terminal and opens whatever you select in Neovim. Load the checkout with
-lazy.nvim (`dir = "~/path/to/nnnyaz"`) or point a plugin spec at
-`TonyLocP/nnnyaz`:
+The Neovim plugin lives in its own repository:
+[TonyLocP/nnnyaz.nvim](https://github.com/TonyLocP/nnnyaz.nvim). It opens nnnyaz
+in a floating terminal, opens whatever you select in Neovim, and relays image
+previews to the outer terminal so they work inside Neovim's `:terminal`.
 
-```lua
-return {
-    -- Use "TonyLocP/nnnyaz" instead of `dir` to install from GitHub.
-    dir = "~/path/to/nnnyaz",
-    name = "nnnyaz",
-    event = "VeryLazy",
-    config = function()
-        require("nnnyaz").setup()
-        vim.keymap.set("n", "<leader>-", "<cmd>Nnnyaz<CR>", { desc = "Open nnnyaz" })
-    end,
-}
-```
-
-`<leader>-` opens nnnyaz on the current file, or in Neovim's working directory
-when the buffer is not a file. `:Nnnyaz cwd` always starts in Neovim's cwd and
-`:Nnnyaz toggle` resumes the last location. Select files with `Space` and press
-`Enter` to open them; a plain quit with no selection leaves Neovim untouched.
-
-The default terminal-mode keymaps mirror the usual file-manager integration:
-
-- `Ctrl+v` — open the selection in vertical splits
-- `Ctrl+x` — open the selection in horizontal splits
-- `Ctrl+t` — open the selection in tabs
-- `Ctrl+q` — send the selection to the quickfix list
-- `Ctrl+\` — make nnnyaz's current directory Neovim's working directory
-
-`require("nnnyaz").setup({ ... })` accepts `command`, `args`, `start_from_file`,
-`change_neovim_cwd_on_close`, `floating_window_scaling_factor`,
-`floating_window_border`, `floating_window_zindex`,
-`floating_window_winblend`, `mouse`, `image_previews`, and `keymaps` (set an
-entry to `false` or the whole table to `false` to disable it).
-`on_select(paths, info)` can replace the default open behavior; return `true`
-to suppress it.
-
-Image previews are off inside Neovim by default because its terminal does not
-render kitty or sixel graphics. Set `image_previews = true` if your setup can
-pass graphics through.
-
-The plugin currently uses nnnyaz's picker mode, so it needs a POSIX system
-(Linux or macOS) with `nnnyaz` on `PATH`.
+nnnyaz supports that relay through the `NNNYAZ_GRAPHICS_PORT`,
+`NNNYAZ_GRAPHICS_TOKEN`, `NNNYAZ_CELL_SIZE`, and `NNNYAZ_IMAGE_PROTOCOL`
+environment variables; the plugin sets them for you.
 
 ## Quitting and the current directory
 
