@@ -635,28 +635,11 @@ exactly the same data as before. On this machine, a 20k-file release reload
 dropped from about 24 ms to about 14 ms; the remaining time is almost entirely
 filesystem metadata calls.
 
-To measure your own machine:
-
-```sh
-cargo build --release
-python3 scripts/bench-reload.py 20000 target/release/nnnyaz
-```
-
 `NNNYAZ_DEBUG=1` also prints `collect` and `sort` timings for each reload.
 
 ## Development
 
-Run the unit and CLI tests with `cargo test`. For a quick end-to-end check of
-the help overlay, picker, and delete confirmation against a real terminal,
-build first and then run the manual pty smoke test:
-
-```sh
-cargo build
-python3 scripts/pty-smoke.py
-```
-
-It uses only the Python standard library. It is deliberately not part of CI
-because pty timing varies between platforms.
+Run the unit and CLI tests with `cargo test`.
 
 ## Yazi compatibility
 

@@ -20,12 +20,10 @@ are candidates, roughly in priority order.
       and a CLI test.
 - [x] **Reload performance** — bounded parallel metadata collection for large
       directories (up to 16 workers above 512 entries) preserves ordering and
-      behavior; `scripts/bench-reload.py` measures reload, collect, and sort
-      phases. A 20k-file release reload went from ~24 ms to ~14 ms here.
+      behavior. A 20k-file release reload went from ~24 ms to ~14 ms here.
 - [x] **Fish wrapper** — `wrappers/nnnyaz.fish` ships with the release archives
       and provides cd-on-quit plus the `f` alias (`y` remains yazi).
-- [x] **Delete confirmation Enter fix** — LF/Ctrl+J is accepted as Enter, with
-      a pty regression check in `scripts/pty-smoke.py`.
+- [x] **Delete confirmation Enter fix** — LF/Ctrl+J is accepted as Enter.
 - [x] **Dolphin-like file tools** — `<A-p>` properties/chmod, `<A-d>` built-in
       default-app menu shared with Yazi, and `u` undo history for reversible
       operations. Undo is conflict-safe and session-scoped.
@@ -268,8 +266,7 @@ are candidates, roughly in priority order.
       metadata is still gathered for every entry before first paint. The
       remaining ~2× gap to Yazi at 50k entries needs a lazy-metadata layer with
       cache invalidation; key latency is already sub-millisecond.
-- [ ] **More integration coverage** — a manual `scripts/pty-smoke.py` now
-      covers help/search and picker; CI-wired pty tests and confirmation flows
+- [ ] **More integration coverage** — CI-wired pty tests and confirmation flows
       remain (kept out of CI to avoid platform-dependent flakiness).
 - [x] **Divergence review** — the "Intentional divergences" list below was
       reviewed and kept on purpose; revisit only when upstream Yazi/nnn changes.
