@@ -108,10 +108,7 @@ pub fn tmux_native_sixel() -> bool {
         let Some((support, features)) = text.split_once('|') else {
             return false;
         };
-        support.trim() == "1"
-            && features
-                .split(',')
-                .any(|feature| feature.trim() == "sixel")
+        support.trim() == "1" && features.split(',').any(|feature| feature.trim() == "sixel")
     })
 }
 
@@ -642,12 +639,8 @@ impl Preview {
                     self.last_streamed = 0;
                 }
                 ImageProtocol::Sixel => {
-                    let mut st = SixelState::new(
-                        self.font,
-                        self.sixel_wrap,
-                        self.settings,
-                        Arc::clone(img),
-                    );
+                    let mut st =
+                        SixelState::new(self.font, self.sixel_wrap, self.settings, Arc::clone(img));
                     st.set_zoom(ZOOM_LEVELS[self.zoom_idx]);
                     self.image_state = Some(ImgState::Sixel(st));
                     self.last_sixel_gen = 0;

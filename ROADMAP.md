@@ -13,7 +13,7 @@ are candidates, roughly in priority order.
 - [x] **`--generate-config`** — prints a commented default `config.toml` that
       round-trips with no warnings; wired into help, completions, the man page,
       and a CLI test.
-- [x] **MSRV and dependency audit** — `Cargo.toml` declares Rust 1.89, CI checks
+- [x] **MSRV and dependency audit** — `Cargo.toml` declares Rust 1.90, CI checks
       that floor, and a `cargo audit` job runs on every push.
 - [x] **`--check-config`** — reports config warnings without starting the TUI,
       exits 1 on warnings, and is wired into help, completions, the man page,

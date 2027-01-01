@@ -167,7 +167,11 @@ pub fn load_video_thumbnail(
     load_video_from(&cache_dir(), path, mtime, size, settings)
 }
 
-fn load_video_shared(dir: &Path, path: &Path, settings: &Settings) -> io::Result<Arc<DynamicImage>> {
+fn load_video_shared(
+    dir: &Path,
+    path: &Path,
+    settings: &Settings,
+) -> io::Result<Arc<DynamicImage>> {
     let target = yazi::target(dir, path);
     if let Some(target) = &target {
         if let Some(img) = decode(target) {
@@ -801,7 +805,9 @@ fn file_transfer_supported() -> bool {
                 _ => {}
             }
         }
-        let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+        let term = std::env::var("TERM")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let program = std::env::var("TERM_PROGRAM")
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -839,9 +845,7 @@ pub fn encode_file(img: &DynamicImage, id: u32, is_tmux: bool) -> Option<(String
     fs::write(&path, rgba.as_raw()).ok()?;
     let b64 = base64_simd::STANDARD.encode_to_string(path.to_string_lossy().as_bytes());
     let esc = if is_tmux { "\x1b\x1b" } else { "\x1b" };
-    let inner = format!(
-        "{esc}_Gq=2,i={id},a=T,C=1,U=1,f=32,t=t,s={w},v={h};{b64}{esc}\\"
-    );
+    let inner = format!("{esc}_Gq=2,i={id},a=T,C=1,U=1,f=32,t=t,s={w},v={h};{b64}{esc}\\");
     let frame = if is_tmux {
         format!("\x1bPtmux;{inner}\x1b\\")
     } else {

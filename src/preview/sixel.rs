@@ -451,9 +451,7 @@ pub fn clear(rect: Rect) -> io::Result<()> {
     let mut seq = Vec::with_capacity(64 + rect.height as usize * (spaces.len() + 12));
     seq.extend_from_slice(b"\x1b7\x1b[0m");
     for y in rect.y..rect.y + rect.height {
-        seq.extend_from_slice(
-            format!("\x1b[{};{}H{}", y + 1, rect.x + 1, spaces).as_bytes(),
-        );
+        seq.extend_from_slice(format!("\x1b[{};{}H{}", y + 1, rect.x + 1, spaces).as_bytes());
     }
     seq.extend_from_slice(b"\x1b8");
     if super::relay::write_bytes(&seq) {
@@ -496,7 +494,12 @@ mod tests {
     fn splits_strips_at_cell_row_boundaries() {
         let mut img = RgbaImage::new(64, 30);
         for (x, y, p) in img.enumerate_pixels_mut() {
-            *p = Rgba([(x * 37 % 256) as u8, (y * 53 % 256) as u8, ((x + y) * 29 % 256) as u8, 255]);
+            *p = Rgba([
+                (x * 37 % 256) as u8,
+                (y * 53 % 256) as u8,
+                ((x + y) * 29 % 256) as u8,
+                255,
+            ]);
         }
         // The 256-colour palette definition alone is a few kilobytes, so use
         // a limit just above one 2-pixel cell row to force splitting.
@@ -513,7 +516,11 @@ mod tests {
             let h: usize = head
                 .split("\"1;1;64;")
                 .nth(1)
-                .map(|v| v.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+                .map(|v| {
+                    v.chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                })
                 .and_then(|v| v.parse().ok())
                 .unwrap();
             if i + 1 < strips.len() {

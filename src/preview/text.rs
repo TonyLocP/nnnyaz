@@ -181,7 +181,10 @@ mod tests {
             .filter_map(|span| span.style.fg)
             .collect();
         assert!(!colors.is_empty());
-        assert!(colors.iter().any(|c| matches!(c, Color::Red | Color::Blue | Color::Magenta | Color::Yellow | Color::Cyan)));
+        assert!(colors.iter().any(|c| matches!(
+            c,
+            Color::Red | Color::Blue | Color::Magenta | Color::Yellow | Color::Cyan
+        )));
         assert!(!colors.iter().any(|c| matches!(c, Color::Rgb(..))));
     }
 

@@ -32,13 +32,13 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
   msrv:
-    name: MSRV (1.89)
+    name: MSRV (1.90)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.89"
+          toolchain: "1.90"
       - uses: Swatinem/rust-cache@v2
       - name: Check with minimum supported Rust
         run: cargo check --locked

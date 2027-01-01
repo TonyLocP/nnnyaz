@@ -397,15 +397,16 @@ fn enable_tmux_passthrough() -> bool {
         .args(&query)
         .output()
         .ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase())
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .to_ascii_lowercase()
+        })
         .unwrap_or_default();
     if current == "on" || current == "all" {
         return false;
     }
-    let mut set = vec![
-        "set".to_string(),
-        "-p".to_string(),
-    ];
+    let mut set = vec!["set".to_string(), "-p".to_string()];
     set.extend(tmux_pane_target());
     set.push("allow-passthrough".to_string());
     set.push("on".to_string());
@@ -422,10 +423,7 @@ fn restore_tmux_passthrough(changed: bool) {
     if !changed {
         return;
     }
-    let mut unset = vec![
-        "set".to_string(),
-        "-pu".to_string(),
-    ];
+    let mut unset = vec!["set".to_string(), "-pu".to_string()];
     unset.extend(tmux_pane_target());
     unset.push("allow-passthrough".to_string());
     let _ = std::process::Command::new("tmux")
