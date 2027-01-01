@@ -30,8 +30,15 @@ All notable changes to nnnyaz are documented here. The format follows
 
 ### Changed
 
+- Text preview syntax highlighting uses the terminal's ANSI colors (the same
+  ANSI tmTheme as Yazi), not the hard-coded Catppuccin Mocha theme.
 - The Neovim plugin moved to `TonyLocP/nnnyaz.nvim`; the bundled
   `lua/nnnyaz/init.lua` and `plugin/nnnyaz.lua` were removed.
+- Preview images are shared with `Arc` between the memory cache, the display
+  state, and the background cache writer, so viewing and cache fills no longer
+  deep-copy decoded pixels.
+- The fallback preview cache now keeps at most 64 MiB (256 files) instead of
+  512 files, evicting the oldest entries first.
 
 ### Fixed
 

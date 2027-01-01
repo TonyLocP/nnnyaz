@@ -6,11 +6,10 @@ use ratatui::{
 };
 use syntect::{
     easy::HighlightLines,
-    highlighting::{FontStyle, Style as SynStyle},
+    highlighting::{FontStyle, Style as SynStyle, Theme},
     parsing::SyntaxSet,
     util::LinesWithEndings,
 };
-use two_face::theme::{EmbeddedLazyThemeSet, EmbeddedThemeName};
 
 use crate::util::sanitize;
 
@@ -18,7 +17,14 @@ use crate::util::sanitize;
 const TEXT_LIMIT: u64 = 256 * 1024;
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
-static THEMES: LazyLock<EmbeddedLazyThemeSet> = LazyLock::new(two_face::theme::extra);
+/// An ANSI theme, the same one Yazi uses when no tmTheme is configured.
+/// Its colors are the terminal palette indices, not fixed RGB values.
+static THEME: LazyLock<Theme> = LazyLock::new(|| {
+    syntect::highlighting::ThemeSet::load_from_reader(&mut std::io::Cursor::new(
+        include_bytes!("../../assets/ansi.tmTheme").as_slice(),
+    ))
+    .expect("embedded ANSI theme is valid")
+});
 
 /// Read up to `TEXT_LIMIT` bytes of a file and syntax-highlight them.
 pub fn preview(path: &Path, tab_size: usize) -> std::io::Result<Vec<Line<'static>>> {
@@ -66,9 +72,7 @@ pub fn highlight(content: &str, ext: &str, name: &str, tab_size: usize) -> Vec<L
                 .and_then(|l| SYNTAXES.find_syntax_by_first_line(l))
         })
         .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
-    let theme = THEMES.get(EmbeddedThemeName::CatppuccinMocha);
-
-    let mut hl = HighlightLines::new(syntax, theme);
+    let mut hl = HighlightLines::new(syntax, &THEME);
     let mut out = Vec::new();
     for line in LinesWithEndings::from(content) {
         let line = expand_tabs(line, tab_size);
@@ -115,7 +119,10 @@ fn expand_tabs(line: &str, tab_size: usize) -> String {
 }
 
 fn convert(s: SynStyle) -> Style {
-    let mut st = Style::new().fg(Color::Rgb(s.foreground.r, s.foreground.g, s.foreground.b));
+    let mut st = Style::new();
+    if let Some(color) = to_ansi_color(s.foreground) {
+        st = st.fg(color);
+    }
     if s.font_style.contains(FontStyle::BOLD) {
         st = st.add_modifier(Modifier::BOLD);
     }
@@ -128,9 +135,33 @@ fn convert(s: SynStyle) -> Style {
     st
 }
 
+/// Map a syntect color to a terminal color, like bat and Yazi do. A theme
+/// color with alpha 0 is a palette index in its red channel; alpha 1 means the
+/// terminal's default foreground.
+fn to_ansi_color(color: syntect::highlighting::Color) -> Option<Color> {
+    if color.a == 0 {
+        Some(match color.r {
+            0x00 => Color::Black,
+            0x01 => Color::Red,
+            0x02 => Color::Green,
+            0x03 => Color::Yellow,
+            0x04 => Color::Blue,
+            0x05 => Color::Magenta,
+            0x06 => Color::Cyan,
+            0x07 => Color::White,
+            n => Color::Indexed(n),
+        })
+    } else if color.a == 1 {
+        None
+    } else {
+        Some(Color::Rgb(color.r, color.g, color.b))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{expand_tabs, highlight};
+    use ratatui::style::Color;
 
     #[test]
     fn tabs_expand_to_stops() {
@@ -139,6 +170,19 @@ mod tests {
         assert_eq!(expand_tabs("abcd\te", 4), "abcd    e");
         assert_eq!(expand_tabs("a\tb", 2), "a b");
         assert_eq!(expand_tabs("a\tb", 0), "a\tb");
+    }
+
+    #[test]
+    fn syntax_uses_terminal_colors() {
+        let lines = highlight("const x = 1; // hi\n", "js", "", 2);
+        let colors: Vec<_> = lines[0]
+            .spans
+            .iter()
+            .filter_map(|span| span.style.fg)
+            .collect();
+        assert!(!colors.is_empty());
+        assert!(colors.iter().any(|c| matches!(c, Color::Red | Color::Blue | Color::Magenta | Color::Yellow | Color::Cyan)));
+        assert!(!colors.iter().any(|c| matches!(c, Color::Rgb(..))));
     }
 
     #[test]

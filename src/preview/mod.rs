@@ -43,7 +43,7 @@ pub type Key = (PathBuf, Option<SystemTime>, u64);
 pub struct Artifact {
     pub kind: &'static str,
     pub data: Vec<Line<'static>>,
-    img: Option<DynamicImage>,
+    img: Option<Arc<DynamicImage>>,
     /// Page count for PDF previews (zero for everything else).
     pages: Option<usize>,
 }
@@ -575,15 +575,19 @@ impl Preview {
                         self.is_tmux,
                         self.shm,
                         self.settings,
-                        img.clone(),
+                        Arc::clone(img),
                     );
                     st.set_zoom(ZOOM_LEVELS[self.zoom_idx]);
                     self.image_state = Some(ImgState::Kitty(st));
                     self.last_streamed = 0;
                 }
                 ImageProtocol::Sixel => {
-                    let mut st =
-                        SixelState::new(self.font, self.is_tmux, self.settings, img.clone());
+                    let mut st = SixelState::new(
+                        self.font,
+                        self.is_tmux,
+                        self.settings,
+                        Arc::clone(img),
+                    );
                     st.set_zoom(ZOOM_LEVELS[self.zoom_idx]);
                     self.image_state = Some(ImgState::Sixel(st));
                     self.last_sixel_gen = 0;

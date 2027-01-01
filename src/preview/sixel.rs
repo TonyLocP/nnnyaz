@@ -42,12 +42,17 @@ pub struct SixelState {
 }
 
 impl SixelState {
-    pub fn new(font: FontSize, is_tmux: bool, settings: Settings, img: DynamicImage) -> Self {
+    pub fn new(
+        font: FontSize,
+        is_tmux: bool,
+        settings: Settings,
+        img: impl Into<Arc<DynamicImage>>,
+    ) -> Self {
         Self {
             font,
             is_tmux,
             settings,
-            img: Arc::new(img),
+            img: img.into(),
             cells: None,
             zoom: 100,
             gen: 0,

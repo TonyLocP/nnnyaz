@@ -304,13 +304,21 @@ Compressed tarballs (`.tar.gz`, `.tgz`, …) are expanded one level so the tar's
 contents are shown instead of the inner `.tar` file. Fonts are rendered as a
 glyph sheet with ImageMagick (`magick`, or `convert` on ImageMagick 6). JSON is
 pretty-printed with `jq`. Tabs in text previews expand to `preview.tab_size`
-spaces (2 by default), so indented source lines keep their shape.
+spaces (2 by default), so indented source lines keep their shape. Syntax
+colors come from the terminal palette, like Yazi.
 
-Decoded images are cached on disk (shared with Yazi when its cache is
-available), and image/video/PDF neighbours are preloaded in the background, so
-navigating back over a folder is instant. The first view of a very large photo
-is decoded and downscaled once; writing it to the cache happens in the
-background rather than delaying the image. EXIF orientation is applied, so
+Decoded images are cached on disk, and image/video/PDF neighbours are preloaded
+in the background, so navigating back over a folder is instant.
+
+When Yazi is installed, nnnyaz uses Yazi's shared preview cache
+(`$TMPDIR/yazi-$UID`, or Yazi's `preview.cache_dir`), so nnnyaz, Yazi, and
+Zenithfile reuse one decoded copy per image instead of keeping one each.
+
+When Yazi's cache is not available (or `preview.cache_dir` is set), the
+fallback cache under the system temp dir is limited to 64 MiB and 256 files;
+the oldest entries are removed first. The first view of a very large photo is
+decoded and downscaled once; writing it to the cache happens in the background
+rather than delaying the image. EXIF orientation is applied, so
 photos from phones and cameras are shown upright. Embedded non-sRGB ICC
 profiles (Display P3, Adobe RGB, grayscale gamma curves, …) are converted to
 sRGB before display; CMYK profiles are left to the decoder, matching Yazi.

@@ -5,6 +5,9 @@ derived from the projects below.
 
 ## Yazi
 
+`assets/ansi.tmTheme` is the ANSI theme from Yazi's prebuilt assets
+(<https://github.com/yazi-rs/prebuilt>), originally from bat
+(<https://github.com/sharkdp/bat>). bat is MIT/Apache-2.0 licensed.
 `src/translit.rs` is derived from Yazi's transliteration table
 (`yazi-shared/src/translit/table.rs`, <https://github.com/sxyazi/yazi>).
 

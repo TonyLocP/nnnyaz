@@ -126,7 +126,7 @@ pub fn load_image(
     mtime: Option<SystemTime>,
     size: u64,
     settings: &Settings,
-) -> io::Result<DynamicImage> {
+) -> io::Result<Arc<DynamicImage>> {
     if let Some(dir) = yazi::cache_dir() {
         return load_shared(&dir, path, settings);
     }
@@ -135,21 +135,20 @@ pub fn load_image(
 
 /// Read or fill a preview in yazi's cache. A miss is decoded from the source
 /// and written back under yazi's key; nnnyaz's own cache is never touched.
-fn load_shared(dir: &Path, path: &Path, settings: &Settings) -> io::Result<DynamicImage> {
+fn load_shared(dir: &Path, path: &Path, settings: &Settings) -> io::Result<Arc<DynamicImage>> {
     let target = yazi::target(dir, path);
     if let Some(target) = &target {
         if let Some(img) = decode(target) {
             if std::env::var_os("NNNYAZ_DEBUG").is_some() {
                 eprintln!("cache: yazi hit {}", target.display());
             }
-            return Ok(img);
+            return Ok(Arc::new(img));
         }
     }
-
     let img = decode_source(path)?;
-    let capped = cap_size(&img, settings.max, settings.filter);
+    let capped = Arc::new(cap_size(&img, settings.max, settings.filter));
     if let Some(target) = &target {
-        schedule_shared(target, &capped, settings.quality);
+        schedule_shared(target, Arc::clone(&capped), settings.quality);
     }
     Ok(capped)
 }
@@ -161,24 +160,23 @@ pub fn load_video_thumbnail(
     mtime: Option<SystemTime>,
     size: u64,
     settings: &Settings,
-) -> io::Result<DynamicImage> {
+) -> io::Result<Arc<DynamicImage>> {
     if let Some(dir) = yazi::cache_dir() {
         return load_video_shared(&dir, path, settings);
     }
     load_video_from(&cache_dir(), path, mtime, size, settings)
 }
 
-fn load_video_shared(dir: &Path, path: &Path, settings: &Settings) -> io::Result<DynamicImage> {
+fn load_video_shared(dir: &Path, path: &Path, settings: &Settings) -> io::Result<Arc<DynamicImage>> {
     let target = yazi::target(dir, path);
     if let Some(target) = &target {
         if let Some(img) = decode(target) {
             if std::env::var_os("NNNYAZ_DEBUG").is_some() {
                 eprintln!("cache: yazi video hit {}", target.display());
             }
-            return Ok(img);
+            return Ok(Arc::new(img));
         }
     }
-
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(
         ".nnnyaz-video-{}-{}.jpg",
@@ -187,9 +185,9 @@ fn load_video_shared(dir: &Path, path: &Path, settings: &Settings) -> io::Result
     ));
     let img = media::extract_video_frame(path, &tmp).and_then(|_| decode_source(&tmp));
     let _ = fs::remove_file(&tmp);
-    let capped = cap_size(&img?, settings.max, settings.filter);
+    let capped = Arc::new(cap_size(&img?, settings.max, settings.filter));
     if let Some(target) = &target {
-        schedule_shared(target, &capped, settings.quality);
+        schedule_shared(target, Arc::clone(&capped), settings.quality);
     }
     Ok(capped)
 }
@@ -200,21 +198,20 @@ fn load_video_from(
     mtime: Option<SystemTime>,
     size: u64,
     settings: &Settings,
-) -> io::Result<DynamicImage> {
+) -> io::Result<Arc<DynamicImage>> {
     let stem = cache_stem(path, mtime, size);
     if let Some(img) = ["png", "jpg"]
         .iter()
         .find_map(|ext| decode(&dir.join(format!("{stem}.{ext}"))))
     {
-        return Ok(img);
+        return Ok(Arc::new(img));
     }
-
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".{stem}.{}.frame.jpg", std::process::id()));
     let img = media::extract_video_frame(path, &tmp).and_then(|_| decode_source(&tmp));
     let _ = fs::remove_file(&tmp);
-    let capped = cap_size(&img?, settings.max, settings.filter);
-    schedule_cache(dir, &stem, &capped, settings.quality);
+    let capped = Arc::new(cap_size(&img?, settings.max, settings.filter));
+    schedule_cache(dir, &stem, Arc::clone(&capped), settings.quality);
     Ok(capped)
 }
 
@@ -229,14 +226,14 @@ pub fn load_pdf_page(
     mtime: Option<SystemTime>,
     size: u64,
     settings: &Settings,
-) -> io::Result<DynamicImage> {
+) -> io::Result<Arc<DynamicImage>> {
     let dir = cache_dir();
     let stem = format!("{}-p{}", cache_stem(path, mtime, size), page);
     if let Some(img) = ["png", "jpg"]
         .iter()
         .find_map(|ext| decode(&dir.join(format!("{stem}.{ext}"))))
     {
-        return Ok(img);
+        return Ok(Arc::new(img));
     }
 
     fs::create_dir_all(&dir)?;
@@ -245,8 +242,8 @@ pub fn load_pdf_page(
     let rendered = PathBuf::from(format!("{}.jpg", prefix.to_string_lossy()));
     let img = decode_source(&rendered);
     let _ = fs::remove_file(&rendered);
-    let capped = cap_size(&img?, settings.max, settings.filter);
-    schedule_cache(&dir, &stem, &capped, settings.quality);
+    let capped = Arc::new(cap_size(&img?, settings.max, settings.filter));
+    schedule_cache(&dir, &stem, Arc::clone(&capped), settings.quality);
     Ok(capped)
 }
 
@@ -256,21 +253,21 @@ pub fn load_font_preview(
     mtime: Option<SystemTime>,
     size: u64,
     settings: &Settings,
-) -> io::Result<DynamicImage> {
+) -> io::Result<Arc<DynamicImage>> {
     if let Some(dir) = yazi::cache_dir() {
         return load_font_shared(&dir, path, settings);
     }
     load_font_from(&cache_dir(), path, mtime, size, settings)
 }
 
-fn load_font_shared(dir: &Path, path: &Path, settings: &Settings) -> io::Result<DynamicImage> {
+fn load_font_shared(dir: &Path, path: &Path, settings: &Settings) -> io::Result<Arc<DynamicImage>> {
     let target = yazi::target(dir, path);
     if let Some(target) = &target {
         if let Some(img) = decode(target) {
             if std::env::var_os("NNNYAZ_DEBUG").is_some() {
                 eprintln!("cache: yazi font hit {}", target.display());
             }
-            return Ok(img);
+            return Ok(Arc::new(img));
         }
     }
 
@@ -282,9 +279,9 @@ fn load_font_shared(dir: &Path, path: &Path, settings: &Settings) -> io::Result<
     ));
     let img = media::render_font_preview(path, &tmp).and_then(|_| decode_source(&tmp));
     let _ = fs::remove_file(&tmp);
-    let capped = cap_size(&img?, settings.max, settings.filter);
+    let capped = Arc::new(cap_size(&img?, settings.max, settings.filter));
     if let Some(target) = &target {
-        schedule_shared(target, &capped, settings.quality);
+        schedule_shared(target, Arc::clone(&capped), settings.quality);
     }
     Ok(capped)
 }
@@ -295,13 +292,13 @@ fn load_font_from(
     mtime: Option<SystemTime>,
     size: u64,
     settings: &Settings,
-) -> io::Result<DynamicImage> {
+) -> io::Result<Arc<DynamicImage>> {
     let stem = cache_stem(path, mtime, size);
     if let Some(img) = ["png", "jpg"]
         .iter()
         .find_map(|ext| decode(&dir.join(format!("{stem}.{ext}"))))
     {
-        return Ok(img);
+        return Ok(Arc::new(img));
     }
 
     fs::create_dir_all(dir)?;
@@ -312,8 +309,8 @@ fn load_font_from(
     ));
     let img = media::render_font_preview(path, &tmp).and_then(|_| decode_source(&tmp));
     let _ = fs::remove_file(&tmp);
-    let capped = cap_size(&img?, settings.max, settings.filter);
-    schedule_cache(dir, &stem, &capped, settings.quality);
+    let capped = Arc::new(cap_size(&img?, settings.max, settings.filter));
+    schedule_cache(dir, &stem, Arc::clone(&capped), settings.quality);
     Ok(capped)
 }
 
@@ -441,18 +438,17 @@ fn load_from(
     mtime: Option<SystemTime>,
     size: u64,
     settings: &Settings,
-) -> io::Result<DynamicImage> {
+) -> io::Result<Arc<DynamicImage>> {
     let stem = cache_stem(path, mtime, size);
     if let Some(img) = ["png", "jpg"]
         .iter()
         .find_map(|ext| decode(&dir.join(format!("{stem}.{ext}"))))
     {
-        return Ok(img);
+        return Ok(Arc::new(img));
     }
-
     let img = decode_source(path)?;
-    let capped = cap_size(&img, settings.max, settings.filter);
-    schedule_cache(dir, &stem, &capped, settings.quality);
+    let capped = Arc::new(cap_size(&img, settings.max, settings.filter));
+    schedule_cache(dir, &stem, Arc::clone(&capped), settings.quality);
     Ok(capped)
 }
 
@@ -482,12 +478,12 @@ enum CacheJob {
     Own {
         dir: PathBuf,
         stem: String,
-        img: DynamicImage,
+        img: Arc<DynamicImage>,
         quality: u8,
     },
     Shared {
         target: PathBuf,
-        img: DynamicImage,
+        img: Arc<DynamicImage>,
         quality: u8,
     },
 }
@@ -533,21 +529,22 @@ fn cache_tx() -> &'static mpsc::Sender<CacheJob> {
     })
 }
 
-/// Queue a fallback-cache write; the caller keeps the in-memory image.
-fn schedule_cache(dir: &Path, stem: &str, img: &DynamicImage, quality: u8) {
+/// Queue a fallback-cache write. The image is shared with the caller through an
+/// `Arc`, so filling the cache copies nothing.
+fn schedule_cache(dir: &Path, stem: &str, img: Arc<DynamicImage>, quality: u8) {
     let _ = cache_tx().send(CacheJob::Own {
         dir: dir.to_path_buf(),
         stem: stem.to_string(),
-        img: img.clone(),
+        img,
         quality,
     });
 }
 
-/// Queue a shared (yazi) cache write; the caller keeps the in-memory image.
-fn schedule_shared(target: &Path, img: &DynamicImage, quality: u8) {
+/// Queue a shared (yazi) cache write; the image is shared through an `Arc`.
+fn schedule_shared(target: &Path, img: Arc<DynamicImage>, quality: u8) {
     let _ = cache_tx().send(CacheJob::Shared {
         target: target.to_path_buf(),
-        img: img.clone(),
+        img,
         quality,
     });
 }
@@ -568,29 +565,42 @@ fn write_cache(dir: &Path, stem: &str, img: &DynamicImage, quality: u8) -> io::R
     Ok(())
 }
 
-/// Best-effort eviction so the temp cache cannot grow without bound.
+/// Best-effort eviction so the fallback temp cache cannot grow without bound.
+/// The budget is by total size and file count; the oldest entries go first.
 fn prune(dir: &Path) {
-    const MAX_FILES: usize = 512;
+    const MAX_FILES: usize = 256;
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<(PathBuf, SystemTime)> = rd
+    let mut files: Vec<(PathBuf, SystemTime, u64)> = rd
         .flatten()
         .filter_map(|e| {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) == Some("tmp") {
                 return None;
             }
-            Some((p, e.metadata().ok()?.modified().ok()?))
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((p, meta.modified().ok()?, meta.len()))
         })
         .collect();
-    if files.len() <= MAX_FILES {
+    let mut total: u64 = files.iter().map(|(_, _, len)| *len).sum();
+    if files.len() <= MAX_FILES && total <= MAX_BYTES {
         return;
     }
-    files.sort_by_key(|(_, t)| *t);
-    let excess = files.len() - MAX_FILES;
-    for (p, _) in files.into_iter().take(excess) {
-        let _ = fs::remove_file(p);
+    files.sort_by_key(|(_, t, _)| *t);
+    let mut remaining = files.len();
+    for (p, _, len) in files {
+        if remaining <= MAX_FILES && total <= MAX_BYTES {
+            break;
+        }
+        if fs::remove_file(&p).is_ok() {
+            remaining -= 1;
+            total = total.saturating_sub(len);
+        }
     }
 }
 
@@ -846,7 +856,7 @@ impl KittyState {
         is_tmux: bool,
         shm: bool,
         settings: Settings,
-        img: DynamicImage,
+        img: impl Into<Arc<DynamicImage>>,
     ) -> Self {
         Self {
             id,
@@ -854,7 +864,7 @@ impl KittyState {
             is_tmux,
             shm,
             settings,
-            img: Arc::new(img),
+            img: img.into(),
             cells: None,
             zoom: 100,
             transmit_gen: Arc::new(AtomicU64::new(0)),
