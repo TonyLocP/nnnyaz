@@ -14,6 +14,7 @@ fn help_and_version_exit_before_terminal_setup() {
     assert!(help.contains("Usage: nnnyaz [OPTIONS] [PATH]"));
     assert!(help.contains("--chooser-file"));
     assert!(help.contains("--check-config"));
+    assert!(help.contains("--update"));
 
     let version = nnnyaz().arg("--version").output().unwrap();
     assert!(version.status.success());

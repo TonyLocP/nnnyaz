@@ -8,6 +8,12 @@ All notable changes to nnnyaz are documented here. The format follows
 
 ### Added
 
+- `--update` downloads the newest release archive for the current platform
+  (Linux x86_64/aarch64, macOS Intel/Apple Silicon), checks its SHA-256
+  checksum, and replaces the running binary. It prints a message and exits 0
+  when the newest release is already installed. It uses `curl` (or `wget`) and
+  `tar`.
+
 - Graphics relay for Neovim: when `NNNYAZ_GRAPHICS_PORT`, `NNNYAZ_GRAPHICS_TOKEN`
   and `NNNYAZ_CELL_SIZE` are set, kitty and sixel preview frames are sent over a
   loopback socket to the `TonyLocP/nnnyaz.nvim` plugin, which forwards them to

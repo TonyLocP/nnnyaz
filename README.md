@@ -50,6 +50,19 @@ cargo build --release
 install -Dm755 target/release/nnnyaz ~/.local/bin/nnnyaz
 ```
 
+To update a prebuilt install in place:
+
+```sh
+nnnyaz --update
+```
+
+It downloads the newest release archive for this platform, checks its SHA-256
+checksum, and replaces the running binary. It needs `curl` (or `wget`) and
+`tar`. If the newest release is already installed, it prints that and exits 0.
+The binary's directory must be writable; otherwise use `sudo`, or reinstall as
+above. Cargo installs are better updated with
+`cargo install --git https://github.com/TonyLocP/nnnyaz --force`.
+
 Shell completions, a man page, and a fish wrapper are included:
 
 ```sh

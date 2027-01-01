@@ -32,6 +32,14 @@ to stdout and exit.
 .B \-\-check\-config
 Report configuration warnings and exit with status 1 if any were found.
 .TP
+.B \-\-update
+Download the newest release for this platform, check its SHA-256 checksum, and
+replace the running binary. Prints a message and exits 0 when the newest
+release is already installed. Needs
+.BR curl " (or " wget )
+and
+.BR tar .
+.TP
 .BI \-\-cwd-file= PATH
 Write the current directory to
 .I PATH

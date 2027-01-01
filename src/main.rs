@@ -12,6 +12,7 @@ mod defaultapp;
 mod openwith;
 mod preview;
 mod translit;
+mod update;
 mod util;
 
 fn main() -> io::Result<()> {

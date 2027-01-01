@@ -49,7 +49,7 @@ use crate::{
         detect::{self, Kind},
         kitty, yazi, ImageProtocol, Key as PreviewKey, Preview,
     },
-    translit,
+    translit, update,
     util::human,
 };
 
@@ -3122,6 +3122,8 @@ struct Cli {
     generate_config: bool,
     /// `--check-config`: report config warnings without starting the TUI.
     check_config: bool,
+    /// `--update`: download the newest release and replace this binary.
+    update: bool,
     /// `-H`: show hidden files at startup.
     show_hidden: bool,
     /// `-T key`: startup sort order and direction.
@@ -3226,6 +3228,7 @@ Options:
   -V, --version              Print the version and exit
       --generate-config      Print a commented default config.toml and exit
       --check-config         Report config warnings and exit (1 if any)
+      --update               Download the newest release and replace this binary
       --cwd-file <PATH>      Write the current directory here on Q
       --chooser-file <PATH>  Picker mode: write chosen paths here
   -p <PATH>                  Alias for --chooser-file (- writes to stdout)
@@ -3283,6 +3286,8 @@ fn parse_cli<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, String> {
             cli.generate_config = true;
         } else if text == "--check-config" {
             cli.check_config = true;
+        } else if text == "--update" {
+            cli.update = true;
         } else if text == "-H" || text == "--hidden" {
             cli.show_hidden = true;
         } else if text == "-i" || text == "--file-info" {
@@ -3815,6 +3820,22 @@ impl App {
         });
         let chooser_null = cli.chooser_null;
         let config::Loaded { config, warnings } = loaded;
+        if cli.update {
+            match update::run() {
+                Ok(update::Outcome::UpToDate(version)) => {
+                    println!("nnnyaz {version} is already up to date");
+                    std::process::exit(0);
+                }
+                Ok(update::Outcome::Updated { from, to, path }) => {
+                    println!("updated nnnyaz {from} -> {to} ({})", path.display());
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    eprintln!("nnnyaz: update failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
         if cli.check_config {
             if warnings.is_empty() {
                 println!("config: OK");
@@ -11276,6 +11297,8 @@ mod tests {
 
         assert!(parse_cli(args(&["--help"])).unwrap().help);
         assert!(parse_cli(args(&["-h"])).unwrap().help);
+        assert!(parse_cli(args(&["--update"])).unwrap().update);
+        assert!(!parse_cli(args(&["--version"])).unwrap().update);
         assert!(parse_cli(args(&["--version"])).unwrap().version);
         assert!(parse_cli(args(&["-V"])).unwrap().version);
         // Help and version win over a starting path without being one.
