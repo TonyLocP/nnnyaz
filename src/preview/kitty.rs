@@ -1929,33 +1929,5 @@ mod tests {
             strips.len(),
             bytes
         );
-
-        // Break down the sixel encode.
-        let rgba = fitted.to_rgba8();
-        let t = Instant::now();
-        let has_alpha = rgba.pixels().any(|p| p[3] == 0);
-        println!("  sixel has_alpha scan: {:?}", t.elapsed());
-        let t = Instant::now();
-        let mut sample = Vec::with_capacity(rgba.len());
-        for p in rgba.pixels() {
-            if p[3] != 0 {
-                sample.extend_from_slice(&[p[0], p[1], p[2], 255]);
-            }
-        }
-        println!("  sixel sample build: {:?}", t.elapsed());
-        let t = Instant::now();
-        let quant = color_quant::NeuQuant::new(20, 256, &sample);
-        println!("  sixel neuquant: {:?}", t.elapsed());
-        let t = Instant::now();
-        let mut sum = 0usize;
-        for p in rgba.pixels() {
-            if p[3] != 0 {
-                sum += quant.index_of(&[p[0], p[1], p[2], 255]);
-            }
-        }
-        println!(
-            "  sixel index_of loop: {:?} (sum {sum}, alpha {has_alpha})",
-            t.elapsed()
-        );
     }
 }
