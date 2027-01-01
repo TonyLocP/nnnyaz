@@ -222,27 +222,10 @@ fn scan_placeholder(it: &mut Peekable<Chars<'_>>, p: char) -> bool {
 /// `Open::match_common`, only openers offered by every target's `[open]` rule
 /// are listed, in the first rule's order.
 pub fn options_for(paths: &[PathBuf], doc: Option<&toml::Value>) -> Vec<Opener> {
-    let mut merged = load_config().unwrap_or_else(|| toml::Value::Table(toml::value::Table::new()));
-    if let Some(over) = doc.and_then(|d| d.as_table()) {
-        if let Some(base) = merged.as_table_mut() {
-            for key in ["opener", "open"] {
-                if let Some(value) = over.get(key) {
-                    base.insert(key.to_string(), value.clone());
-                }
-            }
-        }
-    }
-    let doc = &merged;
-    let mut openers = builtin_openers();
-    if let Some(table) = doc.get("opener").and_then(|v| v.as_table()) {
-        for (name, value) in table {
-            if let Some(op) = parse_opener(name, value) {
-                openers.insert(name.clone(), op);
-            }
-        }
-    }
+    let doc = merged_config(doc);
+    let openers = config_openers(&doc);
 
-    let rules = build_rules(doc);
+    let rules = build_rules(&doc);
     let mut uses: Option<Vec<String>> = None;
     for path in paths {
         let path_uses = matching_uses(&rules, path);
@@ -275,6 +258,96 @@ pub fn options_for(paths: &[PathBuf], doc: Option<&toml::Value>) -> Vec<Opener> 
     } else {
         out
     }
+}
+
+/// The opener picked by the first file-name (`url`) rule for `path`.
+///
+/// These extension fallbacks matter for files whose MIME type is a generic
+/// format: an `.osz` beatmap archive is detected as `application/zip`, so
+/// only the `*.osz` rule sends it to osu!. MIME rules are skipped here, so
+/// opening files whose MIME rule matches keeps nnnyaz's normal behavior.
+pub fn extension_opener_for(path: &Path, doc: Option<&toml::Value>) -> Option<Opener> {
+    let merged = merged_config(doc);
+    let openers = config_openers(&merged);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for rule in build_rules(&merged) {
+        let Some(pattern) = &rule.url else {
+            continue;
+        };
+        if url_matches(pattern, &name) {
+            return rule.uses.iter().find_map(|n| openers.get(n)).cloned();
+        }
+    }
+    None
+}
+
+/// Yazi's config merged with nnnyaz's own `[opener]`/`[open]` override.
+fn merged_config(doc: Option<&toml::Value>) -> toml::Value {
+    let base = load_config().unwrap_or_else(|| toml::Value::Table(toml::value::Table::new()));
+    match doc {
+        Some(over) => merge_docs(base, over),
+        None => base,
+    }
+}
+
+/// Overlay nnnyaz's `[opener]`/`[open]` on top of Yazi's config.
+///
+/// `[open]` merges key by key, so Yazi's base `rules` (with the `*.osz`
+/// extension fallbacks) stay active when nnnyaz only sets `prepend_rules`.
+/// Prepend rules combine with nnnyaz's first; append rules keep Yazi's first.
+/// Other keys, and the `[opener]` table, replace the base value.
+fn merge_docs(mut base: toml::Value, over: &toml::Value) -> toml::Value {
+    let Some(over_table) = over.as_table() else {
+        return base;
+    };
+    let Some(base_table) = base.as_table_mut() else {
+        return base;
+    };
+    if let Some(opener) = over_table.get("opener") {
+        base_table.insert("opener".to_string(), opener.clone());
+    }
+    let Some(user_open) = over_table.get("open").and_then(|v| v.as_table()) else {
+        return base;
+    };
+    let Some(base_open) = base_table.get_mut("open").and_then(|v| v.as_table_mut()) else {
+        base_table.insert("open".to_string(), toml::Value::Table(user_open.clone()));
+        return base;
+    };
+    for (key, value) in user_open {
+        if key == "prepend_rules" || key == "append_rules" {
+            let existing = base_open
+                .get(key)
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let user_rules = value.as_array().cloned().unwrap_or_default();
+            let combined: Vec<toml::Value> = if key == "prepend_rules" {
+                user_rules.into_iter().chain(existing).collect()
+            } else {
+                existing.into_iter().chain(user_rules).collect()
+            };
+            base_open.insert(key.clone(), toml::Value::Array(combined));
+        } else {
+            base_open.insert(key.clone(), value.clone());
+        }
+    }
+    base
+}
+
+/// Built-in openers plus the `[opener]` table from the merged config.
+fn config_openers(doc: &toml::Value) -> HashMap<String, Opener> {
+    let mut openers = builtin_openers();
+    if let Some(table) = doc.get("opener").and_then(|v| v.as_table()) {
+        for (name, value) in table {
+            if let Some(op) = parse_opener(name, value) {
+                openers.insert(name.clone(), op);
+            }
+        }
+    }
+    openers
 }
 
 fn fallback() -> Vec<Opener> {
@@ -1000,6 +1073,63 @@ MimeType=application/pdf;
             file_uri(Path::new("/tmp/a b#c?.pdf")),
             "file:///tmp/a%20b%23c%3F.pdf"
         );
+    }
+
+    #[test]
+    fn osu_archives_use_the_extension_fallback_opener() {
+        let doc: toml::Value = toml::from_str(
+            r#"
+            [opener]
+            osu-archive = { run = "osu-import %s1" }
+
+            [open]
+            prepend_rules = [{ mime = "application/pdf", use = "open" }]
+            rules = [{ url = "*.osz", use = "osu-archive" }]
+            "#,
+        )
+        .unwrap();
+        let path = Path::new("/tmp/map.osz");
+        let op = extension_opener_for(path, Some(&doc)).unwrap();
+        assert_eq!(op.name, "osu-archive");
+        assert_eq!(
+            op.command_for(&[path.to_path_buf()]),
+            "osu-import /tmp/map.osz"
+        );
+        assert!(extension_opener_for(Path::new("/tmp/a.txt"), Some(&doc)).is_none());
+    }
+
+    #[test]
+    fn nnnyaz_open_override_keeps_yazi_rules() {
+        let base: toml::Value = toml::from_str(
+            r#"
+            [opener]
+            osu-archive = { run = "osu-import %s1" }
+
+            [open]
+            prepend_rules = [{ mime = "image/jpeg", use = "open" }]
+            rules = [
+                { mime = "application/zip", use = ["extract", "reveal"] },
+                { url = "*.osk", use = "osu-archive" },
+            ]
+            append_rules = [{ url = "*.last", use = "open" }]
+            "#,
+        )
+        .unwrap();
+        let over: toml::Value = toml::from_str(
+            r#"
+            [open]
+            prepend_rules = [{ mime = "application/pdf", use = "open" }]
+            "#,
+        )
+        .unwrap();
+        let merged = merge_docs(base, &over);
+        let rules = build_rules(&merged);
+        // nnnyaz's prepend rule comes before Yazi's prepend rule.
+        assert_eq!(rules[0].mime.as_deref(), Some("application/pdf"));
+        assert_eq!(rules[1].mime.as_deref(), Some("image/jpeg"));
+        // Yazi's url rules still apply after nnnyaz's prepend rules.
+        let op = extension_opener_for(Path::new("/tmp/skin.osk"), Some(&merged)).unwrap();
+        assert_eq!(op.name, "osu-archive");
     }
 
     #[test]

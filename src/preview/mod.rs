@@ -15,7 +15,7 @@ use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, SystemTime},
@@ -67,6 +67,54 @@ pub fn tmux_active() -> bool {
     term.starts_with("tmux") || term.starts_with("screen")
 }
 
+/// Query tmux for a format value. Targets this pane when `TMUX_PANE` is set,
+/// so a command run from a pane does not pick another client by accident.
+fn tmux_format(format: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new("tmux");
+    cmd.args(["display-message", "-p"]);
+    if let Ok(pane) = std::env::var("TMUX_PANE") {
+        if !pane.is_empty() {
+            cmd.args(["-t", &pane]);
+        }
+    }
+    cmd.arg(format);
+    let out = cmd
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The client terminal name tmux sees, e.g. `foot` or `xterm-ghostty`.
+pub fn tmux_client_termname() -> Option<String> {
+    tmux_format("#{client_termname}")
+}
+
+/// True when tmux itself renders Sixel images (tmux 3.8 built with Sixel)
+/// and the attached client advertised Sixel support. In that case plain Sixel
+/// goes straight to tmux; passthrough is unnecessary and would skip tmux's
+/// pane grid.
+pub fn tmux_native_sixel() -> bool {
+    static NATIVE: OnceLock<bool> = OnceLock::new();
+    *NATIVE.get_or_init(|| {
+        if !tmux_active() {
+            return false;
+        }
+        let Some(text) = tmux_format("#{sixel_support}|#{client_termfeatures}") else {
+            return false;
+        };
+        let Some((support, features)) = text.split_once('|') else {
+            return false;
+        };
+        support.trim() == "1"
+            && features
+                .split(',')
+                .any(|feature| feature.trim() == "sixel")
+    })
+}
+
 enum ImgState {
     Kitty(KittyState),
     Sixel(SixelState),
@@ -103,6 +151,8 @@ pub struct Preview {
     protocol: ImageProtocol,
     font: (u16, u16),
     is_tmux: bool,
+    /// Wrap Sixel in tmux passthrough (tmux without native Sixel only).
+    sixel_wrap: bool,
     shm: bool,
     image_state: Option<ImgState>,
     last_streamed: u64,
@@ -165,6 +215,7 @@ impl Preview {
             protocol: ImageProtocol::None,
             font: (8, 16),
             is_tmux: false,
+            sixel_wrap: false,
             shm: false,
             image_state: None,
             last_streamed: 0,
@@ -189,6 +240,10 @@ impl Preview {
         // The plugin wraps forwarded frames for tmux itself, so the relay
         // stream carries plain kitty APC sequences.
         self.is_tmux = tmux_active() && !relay::is_active();
+        // tmux 3.8 draws Sixel itself, but its input buffer drops any DCS
+        // larger than 1 MiB. The encoder splits strips under that limit; when
+        // tmux lacks native Sixel each strip still needs passthrough.
+        self.sixel_wrap = self.is_tmux && !tmux_native_sixel();
         self.shm = shm && !relay::is_active();
     }
 
@@ -229,7 +284,10 @@ impl Preview {
 
     fn clear_image(&mut self) {
         match self.image_state.take() {
-            Some(ImgState::Kitty(old)) => kitty::stream_delete(old.id(), self.is_tmux),
+            Some(ImgState::Kitty(old)) => {
+                old.cancel();
+                kitty::stream_delete(old.id(), self.is_tmux);
+            }
             Some(ImgState::Sixel(_)) if self.sixel_drawn.is_some() => {
                 self.sixel_clear = true;
             }
@@ -315,15 +373,17 @@ impl Preview {
         if s.drawn() == Some((rect, gen)) {
             return;
         }
+        let wrap = s.wrap_tmux();
         if let Some((old, old_gen)) = self.sixel_drawn {
             if old != rect || old_gen != gen {
                 let _ = sixel::clear(old);
             }
         }
-        let r = sixel::draw(rect, &data);
+        let r = sixel::draw(rect, &data, wrap);
         if std::env::var_os("NNNYAZ_DEBUG").is_some() {
+            let bytes: usize = data.iter().map(|s| s.data.len()).sum();
             eprintln!(
-                "sixel: draw gen={gen} rect={rect:?} bytes={} result={:?}",
+                "sixel: draw gen={gen} rect={rect:?} strips={} bytes={bytes} result={:?}",
                 data.len(),
                 r.as_ref().err()
             );
@@ -584,7 +644,7 @@ impl Preview {
                 ImageProtocol::Sixel => {
                     let mut st = SixelState::new(
                         self.font,
-                        self.is_tmux,
+                        self.sixel_wrap,
                         self.settings,
                         Arc::clone(img),
                     );

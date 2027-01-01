@@ -51,19 +51,37 @@ fn main() -> io::Result<()> {
         let shm = protocol == preview::ImageProtocol::Kitty && !relay && probe_shm();
         (font, shm)
     };
+    let native_sixel = protocol == preview::ImageProtocol::Sixel
+        && preview::tmux_active()
+        && preview::tmux_native_sixel();
     if std::env::var_os("NNNYAZ_DEBUG").is_some() {
         eprintln!(
-            "nnnyaz: protocol={protocol:?} font={font:?} shm={shm} term={:?} tmux={} client_term={:?}",
+            "nnnyaz: protocol={protocol:?} font={font:?} shm={shm} term={:?} tmux={} native_sixel={} client_term={:?}",
             std::env::var("TERM").unwrap_or_default(),
             preview::tmux_active(),
-            tmux_client_termname()
+            native_sixel,
+            preview::tmux_client_termname()
         );
     }
     app.preview_configure(protocol, font, shm);
+    // Standalone nnnyaz inside tmux needs pane passthrough to reach the outer
+    // terminal. tmux 3.8 draws Sixel itself, so foot does not need it; kitty
+    // graphics and old tmux Sixel builds still do. The Neovim relay toggles
+    // this itself, so only do it here when frames go straight to the pty.
+    let passthrough_changed = if !relay
+        && protocol != preview::ImageProtocol::None
+        && preview::tmux_active()
+        && !native_sixel
+    {
+        enable_tmux_passthrough()
+    } else {
+        false
+    };
     let mut terminal = ratatui::init();
     app.enable_keyboard_protocol();
     app.enable_mouse();
     let res = app.run(&mut terminal);
+    restore_tmux_passthrough(passthrough_changed);
     app.save_persistent_session();
     app.save_shell_history();
     app.disable_mouse();
@@ -305,7 +323,7 @@ fn kitty_supported() -> bool {
     // client terminal wins over those hints; a generic tmux client keeps the
     // old fallback for nested sessions.
     if preview::tmux_active() {
-        if let Some(client) = tmux_client_termname() {
+        if let Some(client) = preview::tmux_client_termname() {
             if term_is_kitty(&client) {
                 return true;
             }
@@ -314,13 +332,18 @@ fn kitty_supported() -> bool {
             }
         }
     }
-    let nonempty = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
-    if nonempty("KITTY_WINDOW_ID") || nonempty("GHOSTTY_RESOURCES_DIR") {
-        return true;
-    }
     let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let term = std::env::var("TERM").unwrap_or_default();
-    term_is_kitty(&term_program) || term_is_kitty(&term)
+    // The terminal actually running us wins over inherited Kitty/Ghostty
+    // variables (for example foot started from a tmux or Ghostty session).
+    if term_is_kitty(&term) || term_is_kitty(&term_program) {
+        return true;
+    }
+    if term_implies_sixel(&term) || term_implies_sixel(&term_program) {
+        return false;
+    }
+    let nonempty = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
+    nonempty("KITTY_WINDOW_ID") || nonempty("GHOSTTY_RESOURCES_DIR")
 }
 
 fn term_is_kitty(term: &str) -> bool {
@@ -331,18 +354,16 @@ fn term_is_kitty(term: &str) -> bool {
 /// Sixel support: a `TERM` hint (including tmux's client terminal), or the DA1
 /// reply advertising attribute 4.
 fn sixel_supported() -> bool {
+    // Inside tmux `TERM` is tmux's own type and tmux answers DA1 itself (with
+    // attribute 4 because tmux was built with Sixel), even when the attached
+    // client cannot show Sixel. Only the client terminal name is reliable.
+    if preview::tmux_active() {
+        return preview::tmux_client_termname()
+            .as_deref()
+            .is_some_and(term_implies_sixel);
+    }
     let term = std::env::var("TERM").unwrap_or_default();
     if term_implies_sixel(&term) {
-        return true;
-    }
-    // foot inside tmux has `TERM=tmux-256color`, and tmux answers DA1 itself,
-    // so neither signal reveals foot's sixel support. Ask tmux for the outer
-    // client terminal name before falling back to a DA1 query.
-    if preview::tmux_active()
-        && tmux_client_termname()
-            .as_deref()
-            .is_some_and(term_implies_sixel)
-    {
         return true;
     }
     // A nested pty (Neovim's `:terminal`) never answers DA1, so don't wait for
@@ -359,14 +380,59 @@ fn term_implies_sixel(term: &str) -> bool {
     term.contains("foot") || term.contains("sixel")
 }
 
-/// The client terminal name tmux sees, e.g. `foot` or `tmux-256color`.
-fn tmux_client_termname() -> Option<String> {
-    let out = std::process::Command::new("tmux")
-        .args(["display-message", "-p", "#{client_termname}"])
+fn tmux_pane_target() -> Vec<String> {
+    match std::env::var("TMUX_PANE") {
+        Ok(pane) if !pane.is_empty() => vec!["-t".to_string(), pane],
+        _ => Vec::new(),
+    }
+}
+
+/// Make sure this tmux pane lets graphics escape to the outer terminal.
+/// Returns true when the pane option was changed and must be restored.
+fn enable_tmux_passthrough() -> bool {
+    let mut query = vec!["display-message".to_string(), "-p".to_string()];
+    query.extend(tmux_pane_target());
+    query.push("#{allow-passthrough}".to_string());
+    let current = std::process::Command::new("tmux")
+        .args(&query)
         .output()
-        .ok()?;
-    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!name.is_empty()).then_some(name)
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if current == "on" || current == "all" {
+        return false;
+    }
+    let mut set = vec![
+        "set".to_string(),
+        "-p".to_string(),
+    ];
+    set.extend(tmux_pane_target());
+    set.push("allow-passthrough".to_string());
+    set.push("on".to_string());
+    std::process::Command::new("tmux")
+        .args(&set)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn restore_tmux_passthrough(changed: bool) {
+    if !changed {
+        return;
+    }
+    let mut unset = vec![
+        "set".to_string(),
+        "-pu".to_string(),
+    ];
+    unset.extend(tmux_pane_target());
+    unset.push("allow-passthrough".to_string());
+    let _ = std::process::Command::new("tmux")
+        .args(&unset)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 /// `ESC[?...;4;...c` — DA1 attribute 4 means sixel graphics.

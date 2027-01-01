@@ -14,7 +14,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc, Arc, OnceLock,
     },
     thread,
@@ -785,6 +785,71 @@ pub fn encode_shm(img: &DynamicImage, id: u32, is_tmux: bool) -> Option<String> 
     })
 }
 
+/// True when the outer terminal can load an image from a temporary file
+/// (`t=t`), which keeps multi-megabyte pixel data off the pty and out of
+/// tmux passthrough. Ghostty and kitty both support temporary files and
+/// delete them after reading; foot uses sixel instead.
+fn file_transfer_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        // The Neovim plugin knows the outer terminal and can pass this hint;
+        // inside Neovim's pty TERM describes libvterm, not the terminal.
+        if let Ok(value) = std::env::var("NNNYAZ_FILE_TRANSFER") {
+            match value.trim() {
+                "1" | "true" | "yes" => return true,
+                "0" | "false" | "no" => return false,
+                _ => {}
+            }
+        }
+        let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+        let program = std::env::var("TERM_PROGRAM")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if super::tmux_active() {
+            if let Some(client) = super::tmux_client_termname() {
+                let client = client.to_ascii_lowercase();
+                return client.contains("ghostty") || client.contains("kitty");
+            }
+        }
+        if term.contains("foot") || program.contains("foot") {
+            return false;
+        }
+        if term.contains("ghostty") || program.contains("ghostty") || term.contains("kitty") {
+            return true;
+        }
+        let nonempty = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
+        nonempty("KITTY_WINDOW_ID") || nonempty("GHOSTTY_RESOURCES_DIR")
+    })
+}
+
+/// Write the raw RGBA pixels to a temporary file and send only its path.
+/// Ghostty/kitty read and delete the file, so the pty carries a ~100 byte
+/// frame instead of megabytes. Returns the frame and the path so a cancelled
+/// transmit can remove a file that was never sent. The file name contains
+/// `tty-graphics-protocol`, which both terminals require.
+pub fn encode_file(img: &DynamicImage, id: u32, is_tmux: bool) -> Option<(String, PathBuf)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "tty-graphics-protocol-nnnyaz-{}-{id}-{n}.raw",
+        std::process::id()
+    ));
+    fs::write(&path, rgba.as_raw()).ok()?;
+    let b64 = base64_simd::STANDARD.encode_to_string(path.to_string_lossy().as_bytes());
+    let esc = if is_tmux { "\x1b\x1b" } else { "\x1b" };
+    let inner = format!(
+        "{esc}_Gq=2,i={id},a=T,C=1,U=1,f=32,t=t,s={w},v={h};{b64}{esc}\\"
+    );
+    let frame = if is_tmux {
+        format!("\x1bPtmux;{inner}\x1b\\")
+    } else {
+        inner
+    };
+    Some((frame, path))
+}
+
 /// Write a single APC sequence as its own write.
 pub fn stream_seq(seq: &str) {
     if super::relay::write(seq) {
@@ -797,23 +862,28 @@ pub fn stream_seq(seq: &str) {
 
 /// Write every chunk as its own write syscall. Concatenating them back into
 /// one giant write is exactly the form tmux drops, so this must stay per-chunk.
-pub fn stream_chunks(chunks: &[String]) {
+/// Stops as soon as `cancel` is set, so a preview the user already scrolled
+/// past does not keep flooding the terminal.
+fn stream_chunks_cancellable(chunks: &[String], cancel: &AtomicBool) -> bool {
     if super::relay::is_active() {
-        for c in chunks {
-            super::relay::write(c);
-        }
-        return;
+        return super::relay::write_chunks_cancellable(chunks, cancel);
     }
     let mut out = io::stdout().lock();
     for c in chunks {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
         let _ = out.write_all(c.as_bytes());
     }
     let _ = out.flush();
+    true
 }
 
 /// The APC bytes that free a previous image id.
 pub fn delete_seq(id: u32, is_tmux: bool) -> String {
-    let inner = format!("\x1b\x1b_Gd=1,q=2,i={id}\x1b\x1b\\");
+    // Use the documented Kitty delete action. `d=1` without `a=d` is parsed as
+    // a transmit command by Ghostty (logging an error) and does not delete.
+    let inner = format!("\x1b\x1b_Ga=d,d=I,i={id},q=2\x1b\x1b\\");
     if is_tmux {
         format!("\x1bPtmux;{inner}\x1b\\")
     } else {
@@ -847,6 +917,7 @@ pub struct KittyState {
     zoom: u32,
     transmit_gen: Arc<AtomicU64>,
     transmitted_gen: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl KittyState {
@@ -869,11 +940,17 @@ impl KittyState {
             zoom: 100,
             transmit_gen: Arc::new(AtomicU64::new(0)),
             transmitted_gen: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    /// Stop any transmit still running for this image.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 
     /// Set the zoom percentage (100 = fit). Changing it forces the next
@@ -913,6 +990,9 @@ impl KittyState {
                     super::debug_stamp()
                 );
             }
+            self.cancel.store(true, Ordering::Relaxed);
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.cancel = Arc::clone(&cancel);
             stream_delete(self.id, self.is_tmux);
             let img = Arc::clone(&self.img);
             let target = Arc::clone(&self.transmitted_gen);
@@ -925,15 +1005,24 @@ impl KittyState {
             let _ = thread::Builder::new()
                 .name("kitty-stream".into())
                 .spawn(move || {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let start = std::time::Instant::now();
                     let fitted =
                         fit_to_cells_zoom(&img, font, dims, zoom, settings.max, settings.filter);
                     let fit = start.elapsed();
                     let debug = std::env::var_os("NNNYAZ_DEBUG").is_some();
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
                     if shm {
                         if let Some(seq) = encode_shm(&fitted, id, is_tmux) {
                             stream_seq(&seq);
-                            super::relay::wait_ack(id);
+                            super::relay::wait_ack(id, &cancel);
+                            if cancel.load(Ordering::Relaxed) {
+                                return;
+                            }
                             target.fetch_max(gen, Ordering::SeqCst);
                             if debug {
                                 eprintln!(
@@ -946,9 +1035,43 @@ impl KittyState {
                         }
                         // shared memory unavailable at runtime: fall back
                     }
+                    if file_transfer_supported() {
+                        if let Some((frame, path)) = encode_file(&fitted, id, is_tmux) {
+                            if cancel.load(Ordering::Relaxed) {
+                                let _ = fs::remove_file(&path);
+                                return;
+                            }
+                            stream_seq(&frame);
+                            super::relay::wait_ack(id, &cancel);
+                            if cancel.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            target.fetch_max(gen, Ordering::SeqCst);
+                            if debug {
+                                eprintln!(
+                                    "kitty: stream gen={gen} fit={fit:?} total={:?} (file, t={}ms)",
+                                    start.elapsed(),
+                                    super::debug_stamp()
+                                );
+                            }
+                            return;
+                        }
+                        // temporary file unavailable: fall back to direct chunks
+                    }
                     let chunks = encode_chunks(&fitted, id, is_tmux);
-                    stream_chunks(&chunks);
-                    super::relay::wait_ack(id);
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if !stream_chunks_cancellable(&chunks, &cancel) {
+                        return;
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    super::relay::wait_ack(id, &cancel);
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
                     target.fetch_max(gen, Ordering::SeqCst);
                     if debug {
                         eprintln!(
@@ -989,6 +1112,12 @@ impl KittyState {
                 cell.set_symbol(&symbol).set_style(style);
             }
         }
+    }
+}
+
+impl Drop for KittyState {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1594,8 +1723,8 @@ mod tests {
 
     #[test]
     fn delete_seq_shape() {
-        assert_eq!(delete_seq(9, false), "\x1b_Gd=1,q=2,i=9\x1b\\");
-        assert!(delete_seq(9, true).starts_with("\x1bPtmux;\x1b\x1b_Gd=1,q=2,i=9"));
+        assert_eq!(delete_seq(9, false), "\x1b_Ga=d,d=I,i=9,q=2\x1b\\");
+        assert!(delete_seq(9, true).starts_with("\x1bPtmux;\x1b\x1b_Ga=d,d=I,i=9,q=2"));
         assert!(delete_seq(9, true).ends_with("\x1b\\"));
     }
 
@@ -1790,13 +1919,15 @@ mod tests {
 
         let fitted = fit_to_cells_zoom(&capped, (8, 16), (120, 50), 1.0, IMAGE_MAX, Filter::Box);
         let t = Instant::now();
-        let bytes = crate::preview::sixel::encode(&fitted, false);
+        let strips = crate::preview::sixel::encode(&fitted, 16);
+        let bytes: usize = strips.iter().map(|s| s.data.len()).sum();
         println!(
-            "sixel encode {}x{}: {:?} ({} bytes)",
+            "sixel encode {}x{}: {:?} ({} strips, {} bytes)",
             fitted.width(),
             fitted.height(),
             t.elapsed(),
-            bytes.len()
+            strips.len(),
+            bytes
         );
 
         // Break down the sixel encode.

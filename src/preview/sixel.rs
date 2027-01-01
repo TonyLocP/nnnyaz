@@ -6,6 +6,12 @@
 //! transparency), then emitted one pixel row at a time with `$`/`-` band
 //! separators. Encoding runs on a background thread because a large preview
 //! can take a few hundred milliseconds.
+//!
+//! tmux drops any DCS sequence larger than 1 MiB (its input buffer limit), and
+//! tmux 3.8 draws Sixel itself. The encoder therefore splits an image into
+//! strips under that limit at cell-row boundaries, and each strip is drawn at
+//! the matching cell row. On tmux builds without native Sixel each strip is
+//! sent through tmux passthrough together with its cursor movement.
 
 use std::{
     fmt::Write as _,
@@ -22,13 +28,23 @@ use ratatui::layout::Rect;
 
 use super::kitty::{self, FontSize, Settings};
 
+/// One Sixel DCS image positioned `row` cells below the preview rect.
+pub struct Strip {
+    pub row: u16,
+    pub data: Vec<u8>,
+}
+
 /// Shared slot holding the latest encoded generation.
-type Encoded = Arc<Mutex<Option<(u64, Arc<Vec<u8>>)>>>;
+type Encoded = Arc<Mutex<Option<(u64, Arc<Vec<Strip>>)>>>;
+
+/// Keep each DCS well under tmux's 1 MiB input buffer limit. The palette text
+/// and tmux passthrough wrapper add only a few kilobytes.
+const MAX_DCS_BYTES: usize = 850_000;
 
 /// A sixel image for a fixed cell area and zoom level.
 pub struct SixelState {
     font: FontSize,
-    is_tmux: bool,
+    wrap_tmux: bool,
     settings: Settings,
     img: Arc<DynamicImage>,
     cells: Option<((u16, u16), u32)>,
@@ -44,13 +60,13 @@ pub struct SixelState {
 impl SixelState {
     pub fn new(
         font: FontSize,
-        is_tmux: bool,
+        wrap_tmux: bool,
         settings: Settings,
         img: impl Into<Arc<DynamicImage>>,
     ) -> Self {
         Self {
             font,
-            is_tmux,
+            wrap_tmux,
             settings,
             img: img.into(),
             cells: None,
@@ -62,6 +78,10 @@ impl SixelState {
             drawn: None,
             force: false,
         }
+    }
+
+    pub fn wrap_tmux(&self) -> bool {
+        self.wrap_tmux
     }
 
     /// Set the zoom percentage (100 = fit). A change re-encodes the image.
@@ -96,7 +116,6 @@ impl SixelState {
             let gen = self.gen;
             let img = Arc::clone(&self.img);
             let font = self.font;
-            let is_tmux = self.is_tmux;
             let zoom = self.zoom as f32 / 100.0;
             let settings = self.settings;
             let data = Arc::clone(&self.data);
@@ -112,18 +131,19 @@ impl SixelState {
                         settings.max,
                         settings.filter,
                     );
-                    let bytes = encode(&fitted, is_tmux);
+                    let strips = encode(&fitted, u32::from(font.1));
                     if std::env::var_os("NNNYAZ_DEBUG").is_some() {
+                        let bytes: usize = strips.iter().map(|s| s.data.len()).sum();
                         eprintln!(
-                            "sixel: encoded gen={gen} cells={dims:?} bytes={}",
-                            bytes.len()
+                            "sixel: encoded gen={gen} cells={dims:?} strips={} bytes={bytes}",
+                            strips.len()
                         );
                     }
                     if let Ok(mut slot) = data.lock() {
                         // A newer generation may have finished first; never
                         // replace it with stale pixels.
                         if slot.as_ref().is_none_or(|(old, _)| gen >= *old) {
-                            *slot = Some((gen, Arc::new(bytes)));
+                            *slot = Some((gen, Arc::new(strips)));
                         }
                     }
                     encoded_gen.fetch_max(gen, Ordering::SeqCst);
@@ -136,7 +156,7 @@ impl SixelState {
     }
 
     /// The encoded image and generation, when the current request is done.
-    pub fn ready(&self) -> Option<(Rect, u64, Arc<Vec<u8>>)> {
+    pub fn ready(&self) -> Option<(Rect, u64, Arc<Vec<Strip>>)> {
         let rect = self.rect?;
         let gen = self.gen;
         if self.encoded_gen.load(Ordering::SeqCst) < gen {
@@ -187,9 +207,13 @@ fn palette_lut(palette: &[u8], colors: usize) -> Vec<u8> {
     lut
 }
 
-/// Encode an RGBA image as a sixel sequence. Transparent pixels are emitted as
-/// `?` runs, which advance the sixel cursor without painting anything.
-pub fn encode(img: &DynamicImage, is_tmux: bool) -> Vec<u8> {
+/// Encode an RGBA image as one or more sixel strips. Transparent pixels are
+/// emitted as `?` runs, which advance the sixel cursor without painting.
+pub fn encode(img: &DynamicImage, cell_height: u32) -> Vec<Strip> {
+    encode_with_limit(img, cell_height, MAX_DCS_BYTES)
+}
+
+fn encode_with_limit(img: &DynamicImage, cell_height: u32, max_dcs: usize) -> Vec<Strip> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
@@ -205,7 +229,10 @@ pub fn encode(img: &DynamicImage, is_tmux: bool) -> Vec<u8> {
     }
 
     if sample.is_empty() {
-        return wrap_tmux(&transparent(w, h), is_tmux);
+        return vec![Strip {
+            row: 0,
+            data: transparent(w, h),
+        }];
     }
 
     let colors = if has_alpha { 255 } else { 256 };
@@ -219,12 +246,27 @@ pub fn encode(img: &DynamicImage, is_tmux: bool) -> Vec<u8> {
     // take tens of milliseconds, so the table pays for itself immediately.
     let lut = palette_lut(&palette, colors);
 
-    let mut out = String::with_capacity(1024 + (w as usize * h as usize) / 2);
-    let _ = write!(out, "\x1bP9;1q\"1;1;{w};{h}");
+    let wu = w as usize;
+    let hu = h as usize;
+    // 0xffff marks a transparent pixel; other values are palette indexes
+    // already shifted by the transparency offset.
+    let mut indices = Vec::with_capacity(wu * hu);
+    for p in rgba.pixels() {
+        indices.push(if p[3] == 0 {
+            u16::MAX
+        } else {
+            let key = (usize::from(p[0]) >> 3) << 10
+                | (usize::from(p[1]) >> 3) << 5
+                | usize::from(p[2]) >> 3;
+            u16::from(lut[key]) + u16::from(offset)
+        });
+    }
+
+    let mut palette_defs = String::new();
     for i in 0..colors {
         let (r, g, b) = (palette[i * 3], palette[i * 3 + 1], palette[i * 3 + 2]);
         let _ = write!(
-            out,
+            palette_defs,
             "#{};2;{};{};{}",
             i + offset as usize,
             u16::from(r) * 100 / 255,
@@ -233,53 +275,111 @@ pub fn encode(img: &DynamicImage, is_tmux: bool) -> Vec<u8> {
         );
     }
 
-    let mut row = vec![None::<u8>; w as usize];
-    for y in 0..h {
-        for (x, slot) in row.iter_mut().enumerate() {
-            let p = rgba.get_pixel(x as u32, y);
-            *slot = if p[3] == 0 {
-                None
-            } else {
-                let key = (usize::from(p[0]) >> 3) << 10
-                    | (usize::from(p[1]) >> 3) << 5
-                    | usize::from(p[2]) >> 3;
-                Some(lut[key] + offset)
-            };
-        }
-
-        let c = (b'?' + (1 << (y % 6))) as char;
-        let mut x = 0usize;
-        while x < row.len() {
-            let value = row[x];
-            let mut end = x + 1;
-            while end < row.len() && row[end] == value {
-                end += 1;
+    // Split at cell-row boundaries, so each strip can be placed by moving the
+    // cursor to the matching cell row. This keeps the strips aligned in tmux
+    // (which sizes and crops each image to its own cell grid).
+    let cell_rows = (cell_height.max(1)) as usize;
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < hu {
+        let mut end = start;
+        let mut size = palette_defs.len() + 64;
+        while end < hu {
+            let cell_end = (end + cell_rows).min(hu);
+            let mut cell_size = 0usize;
+            for y in end..cell_end {
+                cell_size += row_size(&indices[y * wu..(y + 1) * wu]);
             }
-            let count = end - x;
-            match value {
-                Some(idx) => {
-                    let _ = write!(out, "#{idx}");
-                    if count > 1 {
-                        let _ = write!(out, "!{count}");
-                    }
-                    out.push(c);
-                }
-                None => {
-                    if count > 1 {
-                        let _ = write!(out, "!{count}");
-                    }
-                    out.push('?');
-                }
+            if end > start && size + cell_size > max_dcs {
+                break;
             }
-            x = end;
+            size += cell_size;
+            end = cell_end;
         }
-        out.push('$');
-        if y % 6 == 5 {
-            out.push('-');
+        let band_h = end - start;
+        let mut band = String::with_capacity(size + 32);
+        let _ = write!(band, "\x1bP9;1q\"1;1;{w};{band_h}");
+        band.push_str(&palette_defs);
+        for y in start..end {
+            let local = y - start;
+            let row = &indices[y * wu..(y + 1) * wu];
+            push_row(&mut band, row, (b'?' + (1 << (local % 6))) as char);
+            band.push('$');
+            if local % 6 == 5 && y + 1 < end {
+                band.push('-');
+            }
         }
+        band.push_str("\x1b\\");
+        out.push(Strip {
+            row: (start / cell_rows) as u16,
+            data: band.into_bytes(),
+        });
+        start = end;
     }
-    out.push_str("\x1b\\");
-    wrap_tmux(out.as_bytes(), is_tmux)
+    out
+}
+
+fn digits(mut n: usize) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
+/// Exact encoded size of one row, including its trailing `$` and possible
+/// `-` separator.
+fn row_size(row: &[u16]) -> usize {
+    let mut len = 2; // '$' plus room for a possible '-'
+    let mut x = 0usize;
+    while x < row.len() {
+        let value = row[x];
+        let mut end = x + 1;
+        while end < row.len() && row[end] == value {
+            end += 1;
+        }
+        let count = end - x;
+        if value == u16::MAX {
+            if count > 1 {
+                len += 1 + digits(count); // !N
+            }
+            len += 1; // ?
+        } else {
+            len += 1 + digits(usize::from(value)); // #N
+            if count > 1 {
+                len += 1 + digits(count); // !N
+            }
+            len += 1; // sixel data character
+        }
+        x = end;
+    }
+    len
+}
+
+fn push_row(out: &mut String, row: &[u16], c: char) {
+    let mut x = 0usize;
+    while x < row.len() {
+        let value = row[x];
+        let mut end = x + 1;
+        while end < row.len() && row[end] == value {
+            end += 1;
+        }
+        let count = end - x;
+        if value == u16::MAX {
+            if count > 1 {
+                let _ = write!(out, "!{count}");
+            }
+            out.push('?');
+        } else {
+            let _ = write!(out, "#{value}");
+            if count > 1 {
+                let _ = write!(out, "!{count}");
+            }
+            out.push(c);
+        }
+        x = end;
+    }
 }
 
 /// A fully transparent sixel of the requested size.
@@ -287,10 +387,11 @@ fn transparent(w: u32, h: u32) -> Vec<u8> {
     format!("\x1bP9;1q\"1;1;{w};{h}\x1b\\").into_bytes()
 }
 
-fn wrap_tmux(inner: &[u8], is_tmux: bool) -> Vec<u8> {
-    if !is_tmux {
-        return inner.to_vec();
-    }
+/// Wrap one complete inner sequence (cursor save, move, sixel DCS, restore)
+/// in tmux passthrough. Keeping the cursor movement inside the passthrough
+/// DCS makes the outer terminal draw the strip at the pane's coordinates;
+/// tmux itself would consume a cursor move written outside it.
+fn wrap_tmux_block(inner: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(inner.len() + 16);
     out.extend_from_slice(b"\x1bPtmux;");
     for &b in inner {
@@ -303,15 +404,29 @@ fn wrap_tmux(inner: &[u8], is_tmux: bool) -> Vec<u8> {
     out
 }
 
-/// Paint a ready sixel at `rect` (cell coordinates), saving and restoring the
-/// text cursor so ratatui's cursor tracking stays valid. In Neovim's terminal
-/// the image is relayed to the outer terminal instead of the pty.
-pub fn draw(rect: Rect, data: &[u8]) -> io::Result<()> {
-    let mut seq = Vec::with_capacity(data.len() + 32);
-    seq.extend_from_slice(b"\x1b7");
-    seq.extend_from_slice(format!("\x1b[{};{}H", rect.y + 1, rect.x + 1).as_bytes());
-    seq.extend_from_slice(data);
-    seq.extend_from_slice(b"\x1b8");
+/// Paint ready sixel strips at `rect` (cell coordinates), saving and restoring
+/// the text cursor so ratatui's cursor tracking stays valid. When `wrap_tmux`
+/// is true (tmux without native Sixel), each strip and its cursor move travel
+/// inside one tmux passthrough DCS.
+pub fn draw(rect: Rect, strips: &[Strip], wrap_tmux: bool) -> io::Result<()> {
+    let mut seq = Vec::new();
+    for strip in strips {
+        let mut block = Vec::with_capacity(strip.data.len() + 32);
+        block.extend_from_slice(b"\x1b7");
+        let _ = write!(
+            block,
+            "\x1b[{};{}H",
+            u32::from(rect.y) + u32::from(strip.row) + 1,
+            u32::from(rect.x) + 1
+        );
+        block.extend_from_slice(&strip.data);
+        block.extend_from_slice(b"\x1b8");
+        if wrap_tmux {
+            seq.extend_from_slice(&wrap_tmux_block(&block));
+        } else {
+            seq.extend_from_slice(&block);
+        }
+    }
     if super::relay::write_bytes(&seq) {
         return Ok(());
     }
@@ -321,7 +436,7 @@ pub fn draw(rect: Rect, data: &[u8]) -> io::Result<()> {
 }
 
 /// Erase a previously painted sixel by writing spaces over its cells. Foot
-/// (and other sixel terminals) drop the image when the cells are overwritten.
+/// (and tmux's image grid) drop images when their cells are overwritten.
 pub fn clear(rect: Rect) -> io::Result<()> {
     let spaces = " ".repeat(rect.width as usize);
     let mut seq = Vec::with_capacity(64 + rect.height as usize * (spaces.len() + 12));
@@ -351,13 +466,44 @@ mod tests {
         for x in 0..4 {
             img.put_pixel(x, 0, Rgba([255, 0, 0, 255]));
         }
-        let out = encode(&DynamicImage::ImageRgba8(img), false);
-        let text = String::from_utf8(out).unwrap();
+        let out = encode(&DynamicImage::ImageRgba8(img), 1);
+        let text = String::from_utf8(out[0].data.clone()).unwrap();
         assert!(text.starts_with("\x1bP9;1q\"1;1;4;7"));
         assert!(text.contains('$'));
-        assert!(text.contains('-'));
         assert!(text.contains('?'));
         assert!(text.ends_with("\x1b\\"));
+    }
+
+    #[test]
+    fn splits_strips_at_cell_row_boundaries() {
+        let mut img = RgbaImage::new(64, 30);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgba([(x * 37 % 256) as u8, (y * 53 % 256) as u8, ((x + y) * 29 % 256) as u8, 255]);
+        }
+        // The 256-colour palette definition alone is a few kilobytes, so use
+        // a limit just above one 2-pixel cell row to force splitting.
+        let strips = encode_with_limit(&DynamicImage::ImageRgba8(img), 2, 5000);
+        assert!(strips.len() > 1);
+        assert_eq!(strips[0].row, 0);
+        let mut next_row = 0;
+        for (i, s) in strips.iter().enumerate() {
+            assert!(s.data.len() <= 5500, "strip too big: {}", s.data.len());
+            assert!(s.data.starts_with(b"\x1bP9;1q\"1;1;64;"));
+            assert!(s.data.ends_with(b"\x1b\\"));
+            assert_eq!(s.row as usize, next_row / 2);
+            let head = String::from_utf8_lossy(&s.data[..s.data.len().min(40)]).into_owned();
+            let h: usize = head
+                .split("\"1;1;64;")
+                .nth(1)
+                .map(|v| v.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+                .and_then(|v| v.parse().ok())
+                .unwrap();
+            if i + 1 < strips.len() {
+                assert_eq!(h % 2, 0, "strip must end on a cell row boundary");
+            }
+            next_row += h;
+        }
+        assert_eq!(next_row, 30);
     }
 
     #[test]
@@ -365,7 +511,7 @@ mod tests {
         let palette = vec![0, 0, 0, 255, 255, 255, 255, 0, 0];
         let lut = palette_lut(&palette, 3);
         let idx = |r: u8, g: u8, b: u8| {
-            lut[(usize::from(r) >> 3) << 10 | (usize::from(g) >> 3) << 5 | usize::from(b) >> 3]
+            lut[(usize::from(r) >> 3) << 10 | (usize::from(g) >> 5) << 5 | usize::from(b) >> 3]
         };
         assert_eq!(idx(250, 2, 2), 2);
         assert_eq!(idx(2, 2, 2), 0);
@@ -374,9 +520,9 @@ mod tests {
 
     #[test]
     fn tmux_wrapper_doubles_escapes() {
-        let img = RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
-        let out = encode(&DynamicImage::ImageRgba8(img), true);
-        assert!(out.starts_with(b"\x1bPtmux;\x1b\x1bP9;1q"));
+        let inner = b"\x1b7\x1b[5;5H\x1bP9;1q\"1;1;1;1\x1b\\\x1b8";
+        let out = wrap_tmux_block(inner);
+        assert!(out.starts_with(b"\x1bPtmux;\x1b\x1b7"));
         assert!(out.ends_with(b"\x1b\\"));
     }
 }

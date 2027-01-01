@@ -5347,6 +5347,12 @@ impl App {
                     return;
                 }
             }
+            // Extension fallbacks such as `*.osz` -> osu! come from the same
+            // Yazi rules the open-with menu uses.
+            if let Some(op) = openwith::extension_opener_for(path, self.config.open.as_ref()) {
+                self.run_rule_opener(term, &op, path);
+                return;
+            }
         }
         let opener = opener_command(
             env::var("OPENER").ok().as_deref(),
@@ -5369,6 +5375,40 @@ impl App {
             .spawn();
         if let Err(err) = r {
             self.status = format!("{opener}: {err}");
+        }
+    }
+
+    /// Run an opener taken from the Yazi `[open]` rules on one file.
+    fn run_rule_opener(&mut self, term: &mut DefaultTerminal, op: &openwith::Opener, path: &Path) {
+        let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let cmd = op.command_for(&[path.to_path_buf()]);
+        if op.block {
+            self.restore_terminal();
+            let status = Command::new(&shell)
+                .arg("-c")
+                .arg(&cmd)
+                .current_dir(&self.cwd)
+                .status();
+            *term = self.init_terminal();
+            match status {
+                Ok(s) if s.success() => self.status = format!("opened with {}", op.label()),
+                Ok(s) => self.status = format!("{}: {s}", op.name),
+                Err(e) => self.status = format!("{}: {e}", op.name),
+            }
+            self.reload();
+        } else {
+            let r = Command::new(&shell)
+                .arg("-c")
+                .arg(&cmd)
+                .current_dir(&self.cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            match r {
+                Ok(_) => self.status = format!("opened with {}", op.label()),
+                Err(e) => self.status = format!("{}: {e}", op.name),
+            }
         }
     }
 

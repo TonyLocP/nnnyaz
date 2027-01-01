@@ -10,12 +10,18 @@
 use std::{
     io::{ErrorKind, Read, Write},
     net::TcpStream,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
 struct Relay {
-    stream: Mutex<TcpStream>,
+    write: Mutex<TcpStream>,
+    /// A cloned handle for reading acks, so waiting for an ack never blocks a
+    /// frame (or a delete) that the UI thread wants to send.
+    read: Mutex<TcpStream>,
 }
 
 static RELAY: OnceLock<Option<Relay>> = OnceLock::new();
@@ -37,8 +43,10 @@ pub fn init() -> bool {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
         stream.write_all(format!("{token}\n").as_bytes()).ok()?;
         stream.flush().ok()?;
+        let read = stream.try_clone().ok()?;
         Some(Relay {
-            stream: Mutex::new(stream),
+            write: Mutex::new(stream),
+            read: Mutex::new(read),
         })
     });
     state.is_some()
@@ -59,24 +67,45 @@ pub fn write_bytes(data: &[u8]) -> bool {
     let Some(relay) = RELAY.get().and_then(|r| r.as_ref()) else {
         return false;
     };
-    let mut stream = relay.stream.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stream = relay.write.lock().unwrap_or_else(|e| e.into_inner());
     let _ = stream.write_all(data);
+    let _ = stream.flush();
+    true
+}
+
+/// Send all chunks of one image while holding the write lock, so chunks of
+/// two images never interleave. Stops when `cancel` is set. Returns false when
+/// no relay is active so the caller can fall back to stdout.
+pub fn write_chunks_cancellable(chunks: &[String], cancel: &AtomicBool) -> bool {
+    let Some(relay) = RELAY.get().and_then(|r| r.as_ref()) else {
+        return false;
+    };
+    let mut stream = relay.write.lock().unwrap_or_else(|e| e.into_inner());
+    for c in chunks {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if stream.write_all(c.as_bytes()).is_err() {
+            break;
+        }
+    }
     let _ = stream.flush();
     true
 }
 
 /// Wait briefly for the plugin's `A<id>\n` acknowledgement after a transmit.
 /// The plugin sends it once the image data has reached the outer terminal.
-pub fn wait_ack(id: u32) {
+/// Stops early when the transmit is cancelled.
+pub fn wait_ack(id: u32, cancel: &AtomicBool) {
     let Some(relay) = RELAY.get().and_then(|r| r.as_ref()) else {
         return;
     };
-    let mut stream = relay.stream.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stream = relay.read.lock().unwrap_or_else(|e| e.into_inner());
     let want = format!("A{id}\n");
     let deadline = Instant::now() + Duration::from_millis(400);
     let mut buf = Vec::new();
     let mut chunk = [0u8; 128];
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
